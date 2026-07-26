@@ -61,9 +61,14 @@ public sealed class PaintSettings
         BackRegionMode == RegionMode.Fill;
 }
 
+public sealed class FlightSettings
+{
+    public string ToggleHotkey { get; set; } = "F5";
+}
+
 public sealed class AppSettings
 {
-    public const int CurrentLayoutVersion = 40;
+    public const int CurrentLayoutVersion = 41;
     public int LayoutVersion { get; set; } = CurrentLayoutVersion;
     public double PanelX { get; set; } = -1.0;
     public double PanelY { get; set; } = -1.0;
@@ -80,4 +85,5 @@ public sealed class AppSettings
     public string UnPreviewHotkey { get; set; } = "F3";
     public string StopHotkey { get; set; } = "F4";
     public PaintSettings Paint { get; set; } = new();
+    public FlightSettings Flight { get; set; } = new();
 }

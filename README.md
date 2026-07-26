@@ -21,10 +21,17 @@
   refinement up to a real 2,560-stroke budget.
 - **Paint Studio** — saves presets, previews and restores paint, undoes the last
   settings change, and shows planned coverage.
+- **True Flight** — toggles camera-relative movement with <kbd>W</kbd>,
+  <kbd>A</kbd>, <kbd>S</kbd>, <kbd>D</kbd>, <kbd>Space</kbd>, and <kbd>Ctrl</kbd>
+  through the game's Mover/Network Physics input route. The runtime validates
+  that backend and reports input transport, server-state replies, and server
+  acceptance as separate evidence. The default toggle hotkey is <kbd>F5</kbd>.
 - **Module SDK v1** — loads trusted local Web modules through validated
   manifests, isolated origins, explicit paint and data permissions, broad
   browser networking, and native process-memory permissions.
-- **MECCHA CHAMELEON update2.8.0 support** — the current native runtime target.
+- **MECCHA CHAMELEON update3.3.0 support** — Steam Build ID `24396565` is the
+  current exact-gated native runtime target; older reviewed identities remain
+  fail-closed compatibility routes.
 
 ## Build and run
 
@@ -59,6 +66,9 @@ packaged executable is written to
 4. Open **Auto Paint** to configure the brushes, regions, material, pacing, and
    detail resolution.
 5. Use **Paint Studio** for presets, preview/restore, undo, and coverage details.
+6. Open **True Flight** or press <kbd>F5</kbd> to toggle flight. Disabling the
+   module, closing the app, losing the bridge, or allowing its heartbeat lease
+   to expire requests restoration of the pawn’s previous movement mode.
 
 Settings remain at `%LOCALAPPDATA%\MecchaCamouflage\config\config.json` across
 app versions. The first updated launch imports and migrates the newest valid

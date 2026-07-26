@@ -81,7 +81,8 @@ namespace
     constexpr int LocalQueueDrainIdleTimeoutMs = 120000;
     constexpr bool MeshFirstPostImportTextureSyncEnabled = false;
     constexpr double MeshFirstRuntimeCoordinateMaxAvgErrorCm = 50.0;
-    constexpr std::uintptr_t RuntimePaintableComponentPackedSourceIdOffset = 0x2A8;
+    constexpr std::uintptr_t RuntimePaintableComponentPackedSourceIdLegacyOffset = 0x2A8;
+    constexpr std::uintptr_t RuntimePaintableComponentPackedSourceIdUpdate330Offset = 0x2E0;
 
     constexpr std::uintptr_t OffClass = 0x10;
     constexpr std::uintptr_t OffName = 0x18;
@@ -92,6 +93,14 @@ namespace
     constexpr std::uintptr_t OffChildren = 0x48;
     constexpr std::uintptr_t OffChildProperties = 0x50;
     constexpr std::uintptr_t OffPropertiesSize = 0x58;
+    // UE 5.6 UFunction parameter header. OffPropertiesSize is the full
+    // Blueprint frame size and must never be used as a ProcessEvent parameter
+    // buffer size.
+    constexpr std::uintptr_t OffUFunctionNumParms = 0xB4;
+    constexpr std::uintptr_t OffUFunctionParmsSize = 0xB6;
+    constexpr std::uintptr_t OffUFunctionReturnValueOffset = 0xB8;
+    constexpr std::uintptr_t OffUFunctionFunctionFlags = 0xB0;
+    constexpr std::uint16_t UFunctionNoReturnValueOffset = 0xFFFF;
     constexpr std::uintptr_t OffUFieldNext = 0x28;
     constexpr std::uintptr_t OffFFieldNext = 0x18;
     constexpr std::uintptr_t OffFFieldName = 0x20;
@@ -137,10 +146,12 @@ namespace
     // admission first so a client which was accepted just before closesocket()
     // cannot start a new game-thread job while the old bridge is draining.
     std::atomic<bool> g_accepting_bridge_commands{false};
+    std::atomic<bool> g_true_flight_public_admission{false};
     // Paint/probe commands share a single Win32 message hook and a single async
     // scheduler.  Make that ownership explicit instead of allowing concurrent
     // handlers to replace one another's hook.
     std::atomic<bool> g_paint_request_in_progress{false};
+    std::atomic<bool> g_paint_dispatch_lane_required{false};
     std::atomic<int> g_paint_request_admission_state{
         static_cast<int>(PaintRequestAdmissionState::Idle)};
     std::mutex g_bridge_start_mutex;
@@ -179,12 +190,24 @@ namespace
     std::atomic<std::int64_t> g_observed_sync_compressed_channel_bytes{0};
     std::atomic<std::int64_t> g_observed_sync_compressed_channel_uncompressed_bytes{0};
     std::mutex g_hook_mutex;
+    std::mutex g_message_hook_mutex;
     std::mutex g_auto_event_watch_sample_mutex;
     std::mutex g_auto_event_watch_lifecycle_mutex;
     std::mutex g_auto_event_watch_wait_mutex;
     std::condition_variable g_auto_event_watch_wait_cv;
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> g_process_event_hook_slots;
-    thread_local bool g_inside_process_event_hook = false;
+    struct ProcessEventHookSlot
+    {
+        std::uintptr_t slot{0};
+        std::uintptr_t original{0};
+        DWORD original_protection{0};
+        bool hook_was_published{false};
+        bool removal_cas_confirmed{false};
+        bool installation_confirmed{false};
+    };
+    std::vector<ProcessEventHookSlot> g_process_event_hook_slots;
+    std::atomic<bool> g_hook_teardown_failed{false};
+    std::atomic<DWORD> g_hook_teardown_last_error{0};
+    thread_local runtime_contract::TrueFlightSharedDispatchState g_shared_dispatch_state{};
     std::atomic<std::uintptr_t> g_auto_event_watch_replication_manager{0};
 
     struct AutoEventWatchEntry
@@ -292,6 +315,26 @@ namespace
         std::atomic<std::uint64_t> cancel_requested_tick_ms{0};
     };
 
+    enum class TrueFlightJobType : int
+    {
+        Set = 0,
+        Status = 1,
+        Heartbeat = 2,
+        ShutdownRestore = 3,
+        ForceInactive = 4,
+    };
+
+    struct QueuedTrueFlightJob
+    {
+        TrueFlightJobType type{TrueFlightJobType::Status};
+        bool requested_enabled{false};
+        std::string response{};
+        bool done{false};
+        std::atomic<bool> cancelled{false};
+        std::atomic<runtime_contract::TrueFlightJobTerminalState> terminal_state{
+            runtime_contract::TrueFlightJobTerminalState::Pending};
+    };
+
     struct TextureSyncObserverSnapshot
     {
         int sync_channel_calls{0};
@@ -310,6 +353,40 @@ namespace
     // queued list.  Thus shutdown can observe planning as active work; there is
     // no queue-empty/async-not-yet-published gap.
     std::vector<std::shared_ptr<QueuedPaintJob>> g_executing_paint_jobs;
+    std::mutex g_true_flight_jobs_mutex;
+    std::mutex g_true_flight_lifecycle_mutex;
+    std::condition_variable g_true_flight_jobs_cv;
+    std::vector<std::shared_ptr<QueuedTrueFlightJob>> g_true_flight_jobs;
+    std::vector<std::shared_ptr<QueuedTrueFlightJob>> g_executing_true_flight_jobs;
+    std::atomic<int> g_true_flight_pending_jobs{0};
+    std::atomic<int> g_true_flight_executing_jobs{0};
+    std::atomic<bool> g_true_flight_runtime_required{false};
+    std::atomic<bool> g_true_flight_enabled{false};
+    std::atomic<bool> g_true_flight_restoring{false};
+    std::atomic<bool> g_true_flight_restore_confirmed{true};
+    std::atomic<bool> g_true_flight_restore_unconfirmed{false};
+    std::atomic<bool> g_true_flight_network_backend_ready{false};
+    std::atomic<bool> g_true_flight_network_backend_schema_valid{false};
+    std::atomic<bool> g_true_flight_network_payload_schema_valid{false};
+    std::atomic<bool> g_true_flight_network_session_schema_valid{false};
+    std::atomic<bool> g_true_flight_network_session_detected{false};
+    std::atomic<bool> g_true_flight_flying_input_patched{false};
+    std::atomic<bool> g_true_flight_network_transport_observed{false};
+    std::atomic<bool> g_true_flight_server_input_correction_observed{false};
+    std::atomic<bool> g_true_flight_server_reply_observed{false};
+    std::atomic<bool> g_true_flight_exact_flying_input_submitted{false};
+    std::atomic<bool> g_true_flight_remote_server_mode_confirmed{false};
+    std::atomic<int> g_true_flight_outbound_flying_server_frame{-1};
+    std::atomic<int> g_true_flight_authoritative_flying_server_frame{-1};
+    std::atomic<std::uint64_t> g_true_flight_authoritative_confirmation_tick_ms{0};
+    std::atomic<std::uint64_t> g_true_flight_server_receive_input_calls{0};
+    std::atomic<std::uint64_t> g_true_flight_on_rep_inputs_calls{0};
+    std::atomic<std::uint64_t> g_true_flight_on_rep_states_calls{0};
+    // An asynchronous SEH does not unwind C++ leases under /EHsc.  Keep an
+    // explicit marker around the True Flight portion of the shared dispatch so
+    // the outer message/ProcessEvent recovery boundary can terminalise its jobs
+    // without poisoning flight when a later paint dispatch is what faulted.
+    std::atomic<bool> g_true_flight_dispatch_active{false};
     std::atomic<bool> g_mesh_snapshot_ready{false};
     std::atomic<bool> g_dump_cancel_requested{false};
 
@@ -321,6 +398,19 @@ namespace
                                           const std::shared_ptr<QueuedPaintJob>& queued_job) -> bool;
     auto tick_mesh_first_batch_async_job() -> void;
     auto drain_paint_jobs_on_game_thread() -> void;
+    auto drain_true_flight_jobs_on_game_thread() -> void;
+    auto maintain_true_flight_on_game_thread() -> void;
+    auto true_flight_before_on_produce_input(void* object, void* function, void* params) -> void;
+    auto true_flight_after_on_produce_input(void* object, void* function, void* params) -> void;
+    auto true_flight_observe_network_before_seh_guarded(void* object,
+                                                         void* function,
+                                                         void* params) noexcept -> void;
+    auto true_flight_observe_network_after_seh_guarded(void* object,
+                                                        void* function) noexcept -> void;
+    auto uninstall_message_hook_if_idle() -> void;
+    using TrueFlightJobsLockedOperation = void (*)(void* context);
+    auto true_flight_run_jobs_locked_seh_safe(TrueFlightJobsLockedOperation operation,
+                                               void* context) -> void;
     auto is_paint_replication_probe_request(const std::string& request) -> bool;
     auto paint_replication_probe_on_game_thread(const std::string& request) -> std::string;
     auto is_paint_packed_replay_probe_request(const std::string& request) -> bool;
@@ -863,6 +953,54 @@ namespace
         return out;
     }
 
+    auto runtime_paintable_component_packed_source_id_offset() -> std::uintptr_t
+    {
+        const auto module = main_module_range();
+        if (!module.base || module.size < sizeof(IMAGE_DOS_HEADER))
+        {
+            return 0;
+        }
+        const auto dos = safe_read<IMAGE_DOS_HEADER>(module.base);
+        if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+            static_cast<std::size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > module.size)
+        {
+            return 0;
+        }
+        const auto nt = safe_read<IMAGE_NT_HEADERS64>(
+            module.base + static_cast<std::uintptr_t>(dos.e_lfanew));
+        if (nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        {
+            return 0;
+        }
+        static const auto text_identity = main_module_text_file_identity();
+        const bool update_3_3_0 =
+            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
+            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
+            nt.OptionalHeader.CheckSum == 0x0A7606F1u &&
+            text_identity.ok && text_identity.raw_size == 0x07AD2000u &&
+            text_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL;
+        if (update_3_3_0)
+        {
+            return RuntimePaintableComponentPackedSourceIdUpdate330Offset;
+        }
+        const bool steam_20260711 =
+            nt.FileHeader.TimeDateStamp == 0xB76CD1AFu &&
+            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
+            nt.OptionalHeader.CheckSum == 0x0A7394E2u &&
+            text_identity.ok && text_identity.raw_size == 0x07AA2800u &&
+            text_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL;
+        const bool update_2_8_0 =
+            nt.FileHeader.TimeDateStamp == 0x047BA867u &&
+            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
+            nt.OptionalHeader.CheckSum == 0x0A7328BBu &&
+            text_identity.ok && text_identity.raw_size == 0x07AA2800u &&
+            text_identity.fnv1a64 == 0x079EDD688D78E96BULL;
+        return steam_20260711 || update_2_8_0
+                   ? RuntimePaintableComponentPackedSourceIdLegacyOffset
+                   : 0;
+    }
+
     auto address_in_main_module(std::uintptr_t address) -> bool
     {
         const auto module = main_module_range();
@@ -1047,6 +1185,53 @@ namespace
             return text;
         }
 
+        auto valid_entry(std::uint32_t id) const noexcept -> bool
+        {
+            if (!pool || table_offset < 0 || table_offset > 0x100 || style < 0 || style > 2)
+            {
+                return false;
+            }
+            const auto block_index = id >> 16;
+            const auto within = static_cast<std::uintptr_t>(id & 0xFFFF) << 1;
+            const auto block = safe_read<std::uintptr_t>(
+                pool + static_cast<std::uintptr_t>(table_offset) +
+                static_cast<std::uintptr_t>(block_index) * sizeof(std::uintptr_t));
+            if (!block)
+            {
+                return false;
+            }
+            const auto header = safe_read<std::uint16_t>(block + within, 0);
+            bool wide = false;
+            int length = 0;
+            if (style == 0)
+            {
+                wide = (header & 1) != 0;
+                length = header >> 1;
+            }
+            else if (style == 2)
+            {
+                wide = (header & 1) != 0;
+                length = (header >> 6) & 0x3FF;
+            }
+            else
+            {
+                length = header & 0x3FF;
+                wide = ((header >> 10) & 1) != 0;
+            }
+            if (length <= 0 || length > 512)
+            {
+                return false;
+            }
+            const auto byte_count = static_cast<std::size_t>(length) * (wide ? sizeof(wchar_t) : 1);
+            std::uint8_t first = 0;
+            std::uint8_t last = 0;
+            const auto data = block + within + sizeof(header);
+            return safe_copy(&first, reinterpret_cast<const void*>(data), sizeof(first)) &&
+                   safe_copy(&last,
+                             reinterpret_cast<const void*>(data + byte_count - 1),
+                             sizeof(last));
+        }
+
         auto detect() -> void
         {
             for (const int off : offsets)
@@ -1219,28 +1404,65 @@ namespace
             return object_name(class_ptr(object));
         }
 
+        auto object_count() const -> int
+        {
+            if (!guobject_array)
+            {
+                return 0;
+            }
+            constexpr int ElementsPerChunk = 65536;
+            constexpr int MaximumChunks = 64;
+            constexpr int MaximumElements = ElementsPerChunk * MaximumChunks;
+            const int max_elements = safe_read<int>(guobject_array + 0x20, 0);
+            const int num_elements = safe_read<int>(guobject_array + 0x24, 0);
+            const int max_chunks = safe_read<int>(guobject_array + 0x28, 0);
+            const int num_chunks = safe_read<int>(guobject_array + 0x2c, 0);
+            const int required_chunks = num_elements > 0
+                                            ? (num_elements + ElementsPerChunk - 1) / ElementsPerChunk
+                                            : 0;
+            if (num_elements <= 0 || num_elements > MaximumElements ||
+                max_elements < num_elements || max_elements > MaximumElements ||
+                num_chunks < required_chunks || num_chunks > MaximumChunks ||
+                max_chunks < num_chunks || max_chunks > MaximumChunks)
+            {
+                return 0;
+            }
+            return num_elements;
+        }
+
+        auto object_at_validated(int index, int validated_count) const -> std::uintptr_t
+        {
+            constexpr int ElementsPerChunk = 65536;
+            if (index < 0 || index >= validated_count)
+            {
+                return 0;
+            }
+            const auto chunks = safe_read<std::uintptr_t>(guobject_array + 0x10);
+            const auto chunk = chunks
+                                   ? safe_read<std::uintptr_t>(
+                                         chunks + static_cast<std::uintptr_t>(index / ElementsPerChunk) * 8)
+                                   : 0;
+            return chunk
+                       ? safe_read<std::uintptr_t>(
+                             chunk + static_cast<std::uintptr_t>(index % ElementsPerChunk) * 0x18)
+                       : 0;
+        }
+
+        auto object_at(int index) const -> std::uintptr_t
+        {
+            return object_at_validated(index, object_count());
+        }
+
         template <typename Fn>
         auto for_each_object(Fn fn) -> void
         {
-            const auto chunks = safe_read<std::uintptr_t>(guobject_array + 0x10);
-            if (!chunks)
+            const int count = object_count();
+            for (int index = 0; index < count; ++index)
             {
-                return;
-            }
-            for (int ci = 0; ci < 64; ++ci)
-            {
-                const auto chunk = safe_read<std::uintptr_t>(chunks + static_cast<std::uintptr_t>(ci) * 8);
-                if (!chunk)
+                const auto obj = object_at_validated(index, count);
+                if (obj && fn(obj))
                 {
-                    break;
-                }
-                for (int wi = 0; wi < 65536; ++wi)
-                {
-                    const auto obj = safe_read<std::uintptr_t>(chunk + static_cast<std::uintptr_t>(wi) * 0x18);
-                    if (obj && fn(obj))
-                    {
-                        return;
-                    }
+                    return;
                 }
             }
         }
@@ -1381,6 +1603,8 @@ namespace
     auto clamp01(double value) -> double;
     auto prop_offset(std::uintptr_t prop) -> int;
     auto prop_element_size(std::uintptr_t prop) -> int;
+    auto reflected_property_class_name(Reflection& ref,
+                                       std::uintptr_t property) -> std::string;
     auto write_number(Reflection& ref, std::uintptr_t prop, std::uint8_t* container, double value) -> bool;
     auto process_event(std::uintptr_t object, std::uintptr_t function, std::uint8_t* params, std::string& failure) -> bool;
     auto read_return_bool(Reflection& ref, std::uintptr_t function, std::uint8_t* params) -> bool;
@@ -1685,6 +1909,90 @@ namespace
             return fallback;
         }
         return safe_read<std::uint8_t>(object + static_cast<std::uintptr_t>(offset), fallback);
+    }
+
+    auto read_current_runtime_brush_settings(Reflection& ref,
+                                             std::uintptr_t component,
+                                             sdk::FRuntimeBrushSettings& out,
+                                             int& observed_offset,
+                                             std::string& failure) -> bool
+    {
+        out = sdk::FRuntimeBrushSettings{};
+        observed_offset = -1;
+        failure.clear();
+        if (!live_uobject(component))
+        {
+            failure = "paint_component_unavailable";
+            return false;
+        }
+        const auto property = find_object_property(ref, component, "CurrentBrushSettings");
+        if (!property)
+        {
+            failure = "CurrentBrushSettings_property_unavailable";
+            return false;
+        }
+        observed_offset = prop_offset(property);
+        const auto component_class = ref.class_ptr(component);
+        const int component_size = safe_read<int>(component_class + OffPropertiesSize, 0);
+        if (reflected_property_class_name(ref, property) != "structproperty" ||
+            prop_element_size(property) != static_cast<int>(sizeof(out)) ||
+            observed_offset < 0 || component_size <= 0 ||
+            observed_offset > component_size - static_cast<int>(sizeof(out)))
+        {
+            failure = "CurrentBrushSettings_property_schema_mismatch";
+            return false;
+        }
+        const auto structure = safe_read<std::uintptr_t>(property + OffFStructPropertyStruct);
+        if (!live_uobject(structure) || ref.object_name(structure) != "RuntimeBrushSettings")
+        {
+            failure = "CurrentBrushSettings_struct_type_mismatch";
+            return false;
+        }
+        struct ExpectedField
+        {
+            const char* name;
+            int offset;
+            int size;
+        };
+        constexpr std::array<ExpectedField, 8> expected_fields{{
+            {"Radius", 0x00, 0x04},
+            {"Hardness", 0x04, 0x04},
+            {"Opacity", 0x08, 0x04},
+            {"Spacing", 0x0C, 0x04},
+            {"Falloff", 0x10, 0x01},
+            {"BlendMode", 0x11, 0x01},
+            {"BrushTexture", 0x18, 0x08},
+            {"Rotation", 0x20, 0x04},
+        }};
+        for (const auto& expected : expected_fields)
+        {
+            const auto field = ref.find_property(structure, expected.name);
+            if (!field || prop_offset(field) != expected.offset ||
+                prop_element_size(field) != expected.size)
+            {
+                failure = std::string("CurrentBrushSettings_field_schema_mismatch:") +
+                          expected.name;
+                return false;
+            }
+        }
+        if (!safe_copy(&out,
+                       reinterpret_cast<const void*>(
+                           component + static_cast<std::uintptr_t>(observed_offset)),
+                       sizeof(out)))
+        {
+            failure = "CurrentBrushSettings_read_failed";
+            out = sdk::FRuntimeBrushSettings{};
+            return false;
+        }
+        const auto brush_texture = reinterpret_cast<std::uintptr_t>(out.BrushTexture);
+        if (!std::isfinite(out.Rotation) ||
+            (brush_texture && !live_uobject_not_destroyed(brush_texture)))
+        {
+            failure = "CurrentBrushSettings_value_invalid";
+            out = sdk::FRuntimeBrushSettings{};
+            return false;
+        }
+        return true;
     }
 
     auto paint_probe_property_schema(Reflection& ref, std::uintptr_t structure, int max_fields = 16) -> std::string
@@ -2080,7 +2388,7 @@ namespace
 
     auto process_event(std::uintptr_t object, std::uintptr_t function, std::uint8_t* params, std::string& failure) -> bool
     {
-        auto target = g_original_process_event.load();
+        auto target = g_original_process_event.load(std::memory_order_acquire);
         if (!target)
         {
             const auto vtable = safe_read<std::uintptr_t>(object);
@@ -2118,6 +2426,81 @@ namespace
         return ok;
     }
 
+    constexpr std::uint64_t CPFParm = 0x80ULL;
+    constexpr std::uint64_t CPFOutParm = 0x100ULL;
+    constexpr std::uint64_t CPFReturnParm = 0x400ULL;
+    constexpr std::uint64_t CPFParameterDirectionMask = CPFParm | CPFOutParm | CPFReturnParm;
+
+    auto reflected_property_class_name(Reflection& ref,
+                                       std::uintptr_t property) -> std::string
+    {
+        const auto field_class = property ? safe_read<std::uintptr_t>(property + 0x08) : 0;
+        return field_class
+                   ? lower_copy(ref.names.resolve(safe_read<std::uint32_t>(field_class, 0)))
+                   : std::string{};
+    }
+
+    auto validate_no_input_return_function(Reflection& ref,
+                                           std::uintptr_t function,
+                                           int expected_size,
+                                           std::uintptr_t& return_property) -> bool
+    {
+        return_property = 0;
+        if (!function || expected_size <= 0 || expected_size > 1024 ||
+            !runtime_contract::true_flight_ufunction_header_valid(
+                safe_read<std::uint8_t>(function + OffUFunctionNumParms, 0),
+                safe_read<std::uint16_t>(function + OffUFunctionParmsSize, 0),
+                safe_read<std::uint16_t>(function + OffUFunctionReturnValueOffset,
+                                         UFunctionNoReturnValueOffset),
+                1,
+                expected_size,
+                0))
+        {
+            return false;
+        }
+        int parameter_count = 0;
+        auto property = safe_read<std::uintptr_t>(function + OffChildProperties);
+        for (int visited = 0; property && visited < 256; ++visited)
+        {
+            const auto flags = safe_read<std::uint64_t>(property + 0x38, 0);
+            if ((flags & CPFParm) != 0)
+            {
+                ++parameter_count;
+                const auto name = ref.names.resolve(safe_read<std::uint32_t>(property + OffFFieldName));
+                const auto property_class = reflected_property_class_name(ref, property);
+                if (name != "ReturnValue" ||
+                    !runtime_contract::true_flight_parameter_direction_valid(
+                        flags,
+                        runtime_contract::TrueFlightParameterDirection::Return) ||
+                    safe_read<int>(property + 0x30, 0) != 1 ||
+                    prop_offset(property) != 0 ||
+                    prop_element_size(property) != expected_size ||
+                    (expected_size == 1 && property_class != "boolproperty") ||
+                    (expected_size == static_cast<int>(sizeof(std::uintptr_t)) &&
+                     property_class != "objectproperty" && property_class != "objectptrproperty"))
+                {
+                    return false;
+                }
+                return_property = property;
+            }
+            const auto next = safe_read<std::uintptr_t>(property + OffFFieldNext);
+            if (next == property)
+            {
+                return false;
+            }
+            property = next;
+            if (!property)
+            {
+                break;
+            }
+            if (visited == 255)
+            {
+                return false;
+            }
+        }
+        return parameter_count == 1 && return_property != 0;
+    }
+
     auto read_return_bool(Reflection& ref, std::uintptr_t function, std::uint8_t* params) -> bool
     {
         for (auto prop = safe_read<std::uintptr_t>(function + OffChildProperties); prop; prop = safe_read<std::uintptr_t>(prop + OffFFieldNext))
@@ -2126,10 +2509,10 @@ namespace
             if (name == "ReturnValue")
             {
                 const auto offset = prop_offset(prop);
-                return offset < 0 ? true : (*(params + offset) != 0);
+                return offset >= 0 && (*(params + offset) != 0);
             }
         }
-        return true;
+        return false;
     }
 
     auto read_return_object(Reflection& ref, std::uintptr_t function, std::uint8_t* params) -> std::uintptr_t
@@ -2153,18 +2536,20 @@ namespace
         {
             return 0;
         }
-        const auto params_size = safe_read<int>(function + OffPropertiesSize, 0);
-        if (params_size < 0 || params_size > 1024)
+        std::uintptr_t return_property = 0;
+        constexpr int params_size = static_cast<int>(sizeof(std::uintptr_t));
+        if (!validate_no_input_return_function(ref, function, params_size, return_property))
         {
             return 0;
         }
-        std::vector<std::uint8_t> params(static_cast<std::size_t>(std::max(1, params_size)), 0);
+        std::vector<std::uint8_t> params(static_cast<std::size_t>(params_size), 0);
         std::string failure{};
         if (!process_event(object, function, params.data(), failure))
         {
             return 0;
         }
-        return read_return_object(ref, function, params.data());
+        return safe_read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(
+            params.data() + prop_offset(return_property)));
     }
 
     auto call_no_params_return_bool(Reflection& ref, std::uintptr_t object, const char* function_name) -> bool
@@ -2174,18 +2559,19 @@ namespace
         {
             return false;
         }
-        const auto params_size = safe_read<int>(function + OffPropertiesSize, 0);
-        if (params_size < 0 || params_size > 1024)
+        std::uintptr_t return_property = 0;
+        constexpr int params_size = 1;
+        if (!validate_no_input_return_function(ref, function, params_size, return_property))
         {
             return false;
         }
-        std::vector<std::uint8_t> params(static_cast<std::size_t>(std::max(1, params_size)), 0);
+        std::vector<std::uint8_t> params(static_cast<std::size_t>(params_size), 0);
         std::string failure{};
         if (!process_event(object, function, params.data(), failure))
         {
             return false;
         }
-        return read_return_bool(ref, function, params.data());
+        return params[static_cast<std::size_t>(prop_offset(return_property))] != 0;
     }
 
     struct SdkBoolCallResult
@@ -2206,20 +2592,21 @@ namespace
             out.failure = std::string(function_name) + "_unavailable";
             return out;
         }
-        const auto params_size = safe_read<int>(function + OffPropertiesSize, 0);
-        if (params_size < 0 || params_size > 1024)
+        std::uintptr_t return_property = 0;
+        constexpr int params_size = 1;
+        if (!validate_no_input_return_function(ref, function, params_size, return_property))
         {
-            out.failure = std::string(function_name) + "_params_size_invalid";
+            out.failure = std::string(function_name) + "_schema_invalid";
             return out;
         }
-        std::vector<std::uint8_t> params(static_cast<std::size_t>(std::max(1, params_size)), 0);
+        std::vector<std::uint8_t> params(static_cast<std::size_t>(params_size), 0);
         if (!process_event(object, function, params.data(), out.failure))
         {
             out.failure = std::string(function_name) + "_process_event_failed:" + out.failure;
             return out;
         }
         out.process_ok = true;
-        out.value = read_return_bool(ref, function, params.data());
+        out.value = params[static_cast<std::size_t>(prop_offset(return_property))] != 0;
         return out;
     }
 
@@ -2793,10 +3180,27 @@ namespace
             failure = "game_window_thread_unavailable pid=" + std::to_string(process_id);
             return false;
         }
-        const auto old_hook = g_message_hook.exchange(nullptr);
+        std::lock_guard<std::mutex> message_hook_lock(g_message_hook_mutex);
+        if (const auto existing = g_message_hook.load(std::memory_order_acquire);
+            existing && g_game_thread_id.load(std::memory_order_acquire) == target.thread_id)
+        {
+            g_game_window.store(target.hwnd, std::memory_order_release);
+            g_process_event_hook_installed.store(true, std::memory_order_release);
+            post_paint_dispatch_message();
+            return true;
+        }
+        const auto old_hook = g_message_hook.load(std::memory_order_acquire);
         if (old_hook)
         {
-            UnhookWindowsHookEx(old_hook);
+            if (!UnhookWindowsHookEx(old_hook))
+            {
+                const auto error = GetLastError();
+                g_hook_teardown_failed.store(true, std::memory_order_release);
+                g_hook_teardown_last_error.store(error, std::memory_order_release);
+                failure = "old_message_hook_remove_failed win32=" + std::to_string(error);
+                return false;
+            }
+            g_message_hook.store(nullptr, std::memory_order_release);
         }
         g_process_event_hook_installed.store(false);
         const auto hook = SetWindowsHookExW(WH_GETMESSAGE, message_hook_proc, nullptr, target.thread_id);
@@ -2805,10 +3209,10 @@ namespace
             failure = "message_hook_install_failed win32=" + std::to_string(GetLastError()) + " thread=" + std::to_string(target.thread_id);
             return false;
         }
-        g_message_hook.store(hook);
-        g_game_thread_id.store(target.thread_id);
-        g_game_window.store(target.hwnd);
-        g_process_event_hook_installed.store(true);
+        g_message_hook.store(hook, std::memory_order_release);
+        g_game_thread_id.store(target.thread_id, std::memory_order_release);
+        g_game_window.store(target.hwnd, std::memory_order_release);
+        g_process_event_hook_installed.store(true, std::memory_order_release);
         post_paint_dispatch_message();
         return true;
     }
@@ -2838,15 +3242,36 @@ namespace
         std::lock_guard<std::mutex> hook_lock(g_hook_mutex);
         for (const auto& entry : g_process_event_hook_slots)
         {
-            if (entry.first == slot_address)
+            if (entry.slot == slot_address)
             {
-                return true;
+                if (entry.installation_confirmed && !entry.removal_cas_confirmed &&
+                    safe_read<std::uintptr_t>(slot_address) == hook &&
+                    g_original_process_event.load(std::memory_order_acquire) == entry.original)
+                {
+                    return true;
+                }
+                failure = "hook_bookkeeping_slot_mismatch";
+                return false;
             }
         }
-        const auto existing_original = g_original_process_event.load();
+        const auto existing_original = g_original_process_event.load(std::memory_order_acquire);
         if (existing_original && existing_original != original)
         {
             failure = "hook_process_event_original_mismatch";
+            return false;
+        }
+        if (safe_read<std::uintptr_t>(slot_address) != original)
+        {
+            failure = "hook_process_event_slot_changed";
+            return false;
+        }
+        try
+        {
+            g_process_event_hook_slots.reserve(g_process_event_hook_slots.size() + 1);
+        }
+        catch (...)
+        {
+            failure = "hook_bookkeeping_allocation_failed";
             return false;
         }
 
@@ -2857,61 +3282,306 @@ namespace
             failure = "hook_virtualprotect_failed win32=" + std::to_string(GetLastError());
             return false;
         }
-        *slot = hook;
-        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(std::uintptr_t));
+        // Reserve/commit bookkeeping and publish the verified original before
+        // any CPU can observe our vtable slot. With capacity reserved above,
+        // this trivial pair insertion cannot allocate.
+        g_process_event_hook_slots.push_back({slot_address, original, old_protect, false, false, false});
+        g_original_process_event.store(original, std::memory_order_release);
+
+        auto* interlocked_slot = reinterpret_cast<PVOID volatile*>(slot);
+        const auto previous = reinterpret_cast<std::uintptr_t>(InterlockedCompareExchangePointer(
+            interlocked_slot,
+            reinterpret_cast<PVOID>(hook),
+            reinterpret_cast<PVOID>(original)));
+        const bool hook_was_published = previous == original;
+        g_process_event_hook_slots.back().hook_was_published = hook_was_published;
+        const bool slot_published = hook_was_published &&
+                                    safe_read<std::uintptr_t>(slot_address) == hook;
+        const bool cache_flushed = slot_published &&
+                                   FlushInstructionCache(GetCurrentProcess(),
+                                                         slot,
+                                                         sizeof(std::uintptr_t)) != FALSE;
         DWORD ignored = 0;
-        VirtualProtect(slot, sizeof(std::uintptr_t), old_protect, &ignored);
-        g_original_process_event.store(original);
-        g_process_event_hook_slots.push_back({slot_address, original});
+        const bool protection_restored = cache_flushed &&
+                                         VirtualProtect(slot,
+                                                        sizeof(std::uintptr_t),
+                                                        old_protect,
+                                                        &ignored) != FALSE;
+        if (!slot_published || !cache_flushed || !protection_restored)
+        {
+            // PAGE_EXECUTE_READWRITE is still active unless the final restore
+            // succeeded. If our CAS published the hook even briefly, restore
+            // only that exact value. A third party may have read/chained it and
+            // replaced the slot meanwhile, so that outcome must remain tracked
+            // as unresolved rather than being forgotten.
+            bool rollback_replaced_hook = false;
+            bool observed_original_after_rollback = false;
+            if (hook_was_published)
+            {
+                const auto rollback_previous = reinterpret_cast<std::uintptr_t>(
+                    InterlockedCompareExchangePointer(interlocked_slot,
+                                                      reinterpret_cast<PVOID>(original),
+                                                      reinterpret_cast<PVOID>(hook)));
+                rollback_replaced_hook = rollback_previous == hook;
+                observed_original_after_rollback =
+                    safe_read<std::uintptr_t>(slot_address) == original;
+            }
+            const bool rollback_cache_flushed = !hook_was_published ||
+                                                FlushInstructionCache(GetCurrentProcess(),
+                                                                      slot,
+                                                                      sizeof(std::uintptr_t)) != FALSE;
+            DWORD rollback_ignored = 0;
+            const bool rollback_protection_restored =
+                VirtualProtect(slot,
+                               sizeof(std::uintptr_t),
+                               old_protect,
+                               &rollback_ignored) != FALSE;
+            const DWORD rollback_error = rollback_protection_restored
+                                             ? 0
+                                             : GetLastError();
+            const bool rollback_confirmed =
+                runtime_contract::process_event_install_rollback_confirmed(
+                    hook_was_published,
+                    rollback_replaced_hook,
+                    observed_original_after_rollback,
+                    rollback_protection_restored) &&
+                rollback_cache_flushed;
+            g_process_event_hook_slots.back().removal_cas_confirmed =
+                hook_was_published && rollback_replaced_hook &&
+                observed_original_after_rollback;
+            if (rollback_confirmed)
+            {
+                g_process_event_hook_slots.pop_back();
+            }
+            else
+            {
+                g_hook_teardown_failed.store(true, std::memory_order_release);
+                const DWORD unresolved_error =
+                    !rollback_protection_restored
+                        ? rollback_error
+                        : (!rollback_cache_flushed ? ERROR_WRITE_FAULT : ERROR_INVALID_STATE);
+                g_hook_teardown_last_error.store(unresolved_error ? unresolved_error
+                                                                  : ERROR_INVALID_STATE,
+                                                 std::memory_order_release);
+            }
+            // Retain the verified original target: a CPU may have loaded the
+            // briefly published hook before rollback and still needs to forward.
+            failure = !slot_published
+                          ? "hook_slot_publish_failed"
+                          : (!cache_flushed ? "hook_instruction_cache_flush_failed"
+                                            : "hook_protection_restore_failed");
+            if (!rollback_confirmed)
+            {
+                failure += " rollback_unconfirmed";
+            }
+            return false;
+        }
+        g_process_event_hook_slots.back().installation_confirmed = true;
         return true;
     }
 
-    auto uninstall_message_hook() -> void
+    auto uninstall_message_hook() -> bool
     {
-        const auto message_hook = g_message_hook.exchange(nullptr);
-        if (message_hook)
+        std::lock_guard<std::mutex> message_hook_lock(g_message_hook_mutex);
+        const auto message_hook = g_message_hook.load(std::memory_order_acquire);
+        if (message_hook && !UnhookWindowsHookEx(message_hook))
         {
-            UnhookWindowsHookEx(message_hook);
+            const auto error = GetLastError();
+            g_hook_teardown_failed.store(true, std::memory_order_release);
+            g_hook_teardown_last_error.store(error, std::memory_order_release);
+            return false;
         }
-        g_game_thread_id.store(0);
-        g_game_window.store(nullptr);
+        g_message_hook.store(nullptr, std::memory_order_release);
+        g_game_thread_id.store(0, std::memory_order_release);
+        g_game_window.store(nullptr, std::memory_order_release);
         g_paint_dispatch_message_pending.store(false, std::memory_order_release);
-        g_process_event_hook_installed.store(false);
+        g_process_event_hook_installed.store(false, std::memory_order_release);
+        return true;
     }
 
-    auto uninstall_process_event_vtable_hooks() -> void
+    struct RegisteredTrueFlightJobsContext
+    {
+        bool registered{false};
+    };
+
+    auto capture_registered_true_flight_jobs_locked(void* raw_context) -> void
+    {
+        auto& context = *static_cast<RegisteredTrueFlightJobsContext*>(raw_context);
+        context.registered = !g_true_flight_jobs.empty() ||
+                             !g_executing_true_flight_jobs.empty();
+    }
+
+    auto uninstall_message_hook_if_idle() -> void
+    {
+        // Snapshot the registered-job lists through the guaranteed-unlock
+        // boundary before taking the message-hook mutex. A newly admitted job
+        // increments pending_jobs before it can enqueue and is therefore still
+        // observed by the atomic checks below.
+        RegisteredTrueFlightJobsContext jobs_context{};
+        true_flight_run_jobs_locked_seh_safe(capture_registered_true_flight_jobs_locked,
+                                             &jobs_context);
+        std::lock_guard<std::mutex> message_hook_lock(g_message_hook_mutex);
+        if (!runtime_contract::true_flight_dispatch_lane_can_uninstall(
+                g_paint_dispatch_lane_required.load(std::memory_order_acquire),
+                g_true_flight_runtime_required.load(std::memory_order_acquire),
+                g_true_flight_pending_jobs.load(std::memory_order_acquire),
+                g_true_flight_executing_jobs.load(std::memory_order_acquire),
+                jobs_context.registered))
+        {
+            return;
+        }
+        const auto message_hook = g_message_hook.load(std::memory_order_acquire);
+        if (message_hook && !UnhookWindowsHookEx(message_hook))
+        {
+            const auto error = GetLastError();
+            g_hook_teardown_failed.store(true, std::memory_order_release);
+            g_hook_teardown_last_error.store(error, std::memory_order_release);
+            return;
+        }
+        g_message_hook.store(nullptr, std::memory_order_release);
+        g_game_thread_id.store(0, std::memory_order_release);
+        g_game_window.store(nullptr, std::memory_order_release);
+        g_paint_dispatch_message_pending.store(false, std::memory_order_release);
+        g_process_event_hook_installed.store(false, std::memory_order_release);
+    }
+
+    auto release_paint_dispatch_lane() -> void
+    {
+        g_paint_dispatch_lane_required.store(false, std::memory_order_release);
+        uninstall_message_hook_if_idle();
+    }
+
+    auto uninstall_process_event_vtable_hooks() -> bool
     {
         const auto hook = reinterpret_cast<std::uintptr_t>(&hooked_process_event);
         std::lock_guard<std::mutex> hook_lock(g_hook_mutex);
-        for (const auto& entry : g_process_event_hook_slots)
+        std::size_t retained = 0;
+        DWORD last_error = 0;
+        for (auto entry : g_process_event_hook_slots)
         {
-            const auto slot_address = entry.first;
-            const auto original = entry.second;
+            const auto slot_address = entry.slot;
+            const auto original = entry.original;
             auto* slot = reinterpret_cast<std::uintptr_t*>(slot_address);
-            DWORD old_protect = 0;
-            if (VirtualProtect(slot, sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &old_protect))
+            const auto current = safe_read<std::uintptr_t>(slot_address);
+            bool removed = false;
+            if (current && current != hook && current != original)
             {
-                if (safe_read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(slot)) == hook)
+                // A third party may have captured/chained our callback before
+                // replacing the slot. Do not overwrite it, but retain ownership
+                // bookkeeping and report teardown as unconfirmed.
+                last_error = ERROR_INVALID_STATE;
+            }
+            else if (current == original)
+            {
+                if (!runtime_contract::process_event_teardown_current_original_confirmed(
+                        entry.hook_was_published,
+                        entry.removal_cas_confirmed))
                 {
-                    *slot = original;
-                    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(std::uintptr_t));
+                    // Seeing the original pointer is not proof that a callback
+                    // which was published earlier is no longer chained. Only
+                    // our own prior CAS can provide that durable evidence.
+                    last_error = ERROR_INVALID_STATE;
                 }
-                DWORD ignored = 0;
-                VirtualProtect(slot, sizeof(std::uintptr_t), old_protect, &ignored);
+                else
+                {
+                    const bool flushed = FlushInstructionCache(GetCurrentProcess(),
+                                                               slot,
+                                                               sizeof(std::uintptr_t)) != FALSE;
+                    DWORD ignored = 0;
+                    const bool protected_ok = VirtualProtect(slot,
+                                                             sizeof(std::uintptr_t),
+                                                             entry.original_protection,
+                                                             &ignored) != FALSE;
+                    removed = flushed && protected_ok;
+                    if (!removed)
+                    {
+                        last_error = GetLastError();
+                    }
+                }
+            }
+            else if (current == hook)
+            {
+                if (!entry.hook_was_published || entry.removal_cas_confirmed)
+                {
+                    // This pointer was not published by the outstanding
+                    // installation record (or was already removed by us).
+                    // Do not overwrite a third party that republished it.
+                    last_error = ERROR_INVALID_STATE;
+                }
+                else
+                {
+                    DWORD old_protect = 0;
+                    if (!VirtualProtect(slot,
+                                        sizeof(std::uintptr_t),
+                                        PAGE_EXECUTE_READWRITE,
+                                        &old_protect))
+                    {
+                        last_error = GetLastError();
+                    }
+                    else
+                    {
+                        auto* interlocked_slot = reinterpret_cast<PVOID volatile*>(slot);
+                        const auto previous = reinterpret_cast<std::uintptr_t>(
+                            InterlockedCompareExchangePointer(interlocked_slot,
+                                                              reinterpret_cast<PVOID>(original),
+                                                              reinterpret_cast<PVOID>(hook)));
+                        const auto after = safe_read<std::uintptr_t>(slot_address);
+                        const bool restored_by_us = previous == hook && after == original;
+                        if (restored_by_us)
+                        {
+                            entry.removal_cas_confirmed = true;
+                        }
+                        const bool flushed = !restored_by_us ||
+                                             FlushInstructionCache(GetCurrentProcess(),
+                                                                   slot,
+                                                                   sizeof(std::uintptr_t)) != FALSE;
+                        DWORD ignored = 0;
+                        const DWORD target_protection = restored_by_us
+                                                            ? entry.original_protection
+                                                            : old_protect;
+                        const bool protected_ok = VirtualProtect(slot,
+                                                                 sizeof(std::uintptr_t),
+                                                                 target_protection,
+                                                                 &ignored) != FALSE;
+                        removed = restored_by_us && flushed && protected_ok;
+                        if (!removed)
+                        {
+                            last_error = GetLastError();
+                        }
+                    }
+                }
+            }
+            if (!removed)
+            {
+                g_process_event_hook_slots[retained++] = entry;
             }
         }
-        g_process_event_hook_slots.clear();
+        g_process_event_hook_slots.resize(retained);
+        if (retained != 0)
+        {
+            g_hook_teardown_failed.store(true, std::memory_order_release);
+            g_hook_teardown_last_error.store(last_error ? last_error : ERROR_WRITE_FAULT,
+                                             std::memory_order_release);
+        }
         // The DLL remains resident after bridge shutdown.  A CPU may already have
         // loaded the old vtable slot and enter hooked_process_event after the slot
         // is restored.  Retaining the verified original target lets that late
         // callback forward the UE event instead of dropping it.
+        return retained == 0;
     }
 
-    auto uninstall_process_event_hook() -> void
+    auto uninstall_process_event_hook() -> bool
     {
-        uninstall_message_hook();
-        uninstall_process_event_vtable_hooks();
-        g_process_event_hook_installed.store(false);
+        const bool message_removed = uninstall_message_hook();
+        const bool vtables_removed = uninstall_process_event_vtable_hooks();
+        const bool removed = message_removed && vtables_removed;
+        if (removed)
+        {
+            g_hook_teardown_failed.store(false, std::memory_order_release);
+            g_hook_teardown_last_error.store(0, std::memory_order_release);
+            g_process_event_hook_installed.store(false, std::memory_order_release);
+        }
+        return removed;
     }
 
     auto wait_for_hook_callbacks_quiescent(std::chrono::milliseconds timeout) -> bool
@@ -3428,6 +4098,8 @@ namespace
         std::uintptr_t k2_get_actor_location_function{0};
         sdk::FVector body_world_position{};
         std::uintptr_t component{0};
+        int runtime_paintable_offset{-1};
+        std::string runtime_paintable_source{"unresolved"};
         std::uintptr_t relay_component{0};
         std::uintptr_t server_packed_paint_batch_function{0};
         std::uintptr_t server_relay_packed_stroke_batch_function{0};
@@ -3945,7 +4617,8 @@ namespace
                ",\"body_world_x\":" + std::to_string(ctx.body_world_position.X) +
                ",\"body_world_y\":" + std::to_string(ctx.body_world_position.Y) +
                ",\"body_world_z\":" + std::to_string(ctx.body_world_position.Z) +
-               ",\"runtime_paintable_offset\":\"0xb68\"" +
+               ",\"runtime_paintable_offset\":" + std::to_string(ctx.runtime_paintable_offset) +
+               ",\"runtime_paintable_source\":\"" + json_escape(ctx.runtime_paintable_source) + "\"" +
                ",\"component\":\"" + hex_address(ctx.component) + "\"" +
                ",\"component_class\":\"" + json_escape(ref.class_name(ctx.component)) + "\"" +
                ",\"relay_component\":\"" + hex_address(ctx.relay_component) + "\"" +
@@ -4067,7 +4740,22 @@ namespace
                 ctx.body_world_position = location_params.ReturnValue;
             }
         }
-        ctx.component = safe_read<std::uintptr_t>(ctx.pawn + sdk::FieldOffsets::BP_FirstPersonCharacter_RuntimePaintable);
+        const auto runtime_paintable_property =
+            find_object_property(ref, ctx.pawn, "RuntimePaintable");
+        if (runtime_paintable_property &&
+            (reflected_property_class_name(ref, runtime_paintable_property) == "objectproperty" ||
+             reflected_property_class_name(ref, runtime_paintable_property) == "objectptrproperty") &&
+            prop_element_size(runtime_paintable_property) ==
+                static_cast<int>(sizeof(std::uintptr_t)))
+        {
+            ctx.runtime_paintable_offset = prop_offset(runtime_paintable_property);
+            if (ctx.runtime_paintable_offset >= 0)
+            {
+                ctx.component = safe_read<std::uintptr_t>(
+                    ctx.pawn + static_cast<std::uintptr_t>(ctx.runtime_paintable_offset));
+                ctx.runtime_paintable_source = "local_pawn_runtime_reflection";
+            }
+        }
         auto component_class = lower_copy(ref.class_name(ctx.component));
         if (!live_uobject(ctx.component) || !contains_text(component_class, "runtimepaint"))
         {
@@ -4080,6 +4768,7 @@ namespace
                 {
                     ctx.pawn = selected.pawn;
                 }
+                ctx.runtime_paintable_source = "local_component_inventory:" + selected.source;
                 component_class = lower_copy(ref.class_name(ctx.component));
             }
         }
@@ -7189,8 +7878,9 @@ namespace
         MeshFirstPackedRadiusCalibration out{};
         // Supported Shipping builds: USkeletalMeshComponent inherited
         // FBoxSphereBounds3d::SphereRadius is a double at +0x138.  The native
-        // preflight reads and doubles this same field (update2.8.0 RVA
-        // 0x50F5F20; prior supported Steam build RVA 0x50F6110).
+        // preflight reads the same live skeletal-mesh bounds contract
+        // (update3.3.0 RVA 0x5160660; update2.8.0 RVA 0x50F5F20; prior
+        // supported Steam build RVA 0x50F6110).
         constexpr std::uintptr_t MeshBoundsSphereRadiusOffset = 0x138;
         if (!live_uobject(mesh) ||
             !safe_copy(&out.mesh_sphere_radius,
@@ -12636,9 +13326,25 @@ namespace
         }
 
         sdk::FRuntimeBrushSettings base_brush{};
-        safe_copy(&base_brush,
-                  reinterpret_cast<const void*>(ctx.component + sdk::FieldOffsets::RuntimePaintable_CurrentBrushSettings),
-                  sizeof(base_brush));
+        int current_brush_settings_offset = -1;
+        std::string current_brush_settings_failure{};
+        const bool current_brush_settings_reflected =
+            read_current_runtime_brush_settings(ref,
+                                                ctx.component,
+                                                base_brush,
+                                                current_brush_settings_offset,
+                                                current_brush_settings_failure);
+        metadata += ",\"current_brush_settings_reflected\":" +
+                    std::string(json_bool(current_brush_settings_reflected));
+        metadata += ",\"current_brush_settings_offset\":" +
+                    std::to_string(current_brush_settings_offset);
+        metadata += ",\"current_brush_settings_source\":\"" +
+                    std::string(current_brush_settings_reflected
+                                    ? "runtime_reflection"
+                                    : "bridge_verified_defaults") +
+                    "\"";
+        metadata += ",\"current_brush_settings_failure\":\"" +
+                    json_escape(current_brush_settings_failure) + "\"";
         base_brush.Hardness = 1.0f;
         base_brush.Opacity = 1.0f;
         base_brush.Spacing = 1.0f;
@@ -13358,6 +14064,8 @@ namespace
         const bool packed_relay_available = ctx.server_relay_packed_stroke_batch_function != 0 && live_uobject(ctx.relay_component);
         const bool use_packed_relay_route = false;
         sdk::FGuid packed_source_id{};
+        const auto packed_source_id_offset =
+            runtime_paintable_component_packed_source_id_offset();
         std::string packed_source_id_failure = normal_paint_requires_packed ? "not_checked" : "not_required";
         bool packed_source_id_available = false;
         if (normal_paint_requires_packed && packed_component_available && packed_batch_compatible)
@@ -13407,7 +14115,8 @@ namespace
         metadata += ",\"server_relay_packed_stroke_batch_function\":\"" + hex_address(ctx.server_relay_packed_stroke_batch_function) + "\"";
         metadata += ",\"server_packed_paint_batch_used\":" + std::string(json_bool(use_packed_server_batch));
         metadata += ",\"server_packed_paint_batch_route\":\"component\"";
-        metadata += ",\"server_packed_source_id_offset\":\"" + hex_address(RuntimePaintableComponentPackedSourceIdOffset) + "\"";
+        metadata += ",\"server_packed_source_id_offset\":\"" +
+                    hex_address(packed_source_id_offset) + "\"";
         metadata += ",\"server_packed_source_id_available\":" + std::string(json_bool(packed_source_id_available));
         metadata += ",\"server_packed_source_id_failure\":\"" + json_escape(packed_source_id_failure) + "\"";
         metadata += ",\"server_packed_batch_limit_cap\":" + std::to_string(PackedReplicationBatchSize);
@@ -17205,8 +17914,8 @@ namespace
         stroke.SkeletalTriangleBarycentric.Z = barycentric_c;
         // Do not copy the normalized UV radius into the world-radius field.
         // The game's packed compact-stroke expander treats <= 0 as the sentinel
-        // for deriving a mesh-correct world radius (update2.8.0 RVAs
-        // 0x50F63B0 -> 0x50F5F20).
+        // for deriving a mesh-correct world radius (update3.3.0 RVAs
+        // 0x514C3F0 -> 0x5160660; update2.8.0 RVAs 0x50F63B0 -> 0x50F5F20).
         stroke.EffectiveBrushWorldRadius = runtime_contract::PackedMeshAnchorWorldRadiusAuto;
         stroke.EffectiveSubdivisionLevel = runtime_contract::PackedMeshAnchorSubdivisionLevelAuto;
         stroke.EffectiveSubdivisionPixelSize = runtime_contract::PackedMeshAnchorSubdivisionPixelSizeAuto;
@@ -17257,8 +17966,15 @@ namespace
             failure = "paint_component_unavailable";
             return false;
         }
+        const auto source_id_offset =
+            runtime_paintable_component_packed_source_id_offset();
+        if (!source_id_offset)
+        {
+            failure = "source_id_build_layout_unsupported";
+            return false;
+        }
         if (!safe_copy(&id,
-                       reinterpret_cast<const void*>(component + RuntimePaintableComponentPackedSourceIdOffset),
+                       reinterpret_cast<const void*>(component + source_id_offset),
                        sizeof(id)))
         {
             failure = "source_id_read_failed";
@@ -17587,8 +18303,11 @@ namespace
             return false;
         }
         sdk::FGuid component_source_after{};
-        if (!safe_copy(&component_source_after,
-                       reinterpret_cast<const void*>(component + RuntimePaintableComponentPackedSourceIdOffset),
+        const auto source_id_offset =
+            runtime_paintable_component_packed_source_id_offset();
+        if (!source_id_offset ||
+            !safe_copy(&component_source_after,
+                       reinterpret_cast<const void*>(component + source_id_offset),
                        sizeof(component_source_after)) ||
             !guid_equal(component_source_after, component_source_id))
         {
@@ -17725,17 +18444,31 @@ namespace
             nt.FileHeader.TimeDateStamp == 0x047BA867u &&
             nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
             nt.OptionalHeader.CheckSum == 0x0A7328BBu;
-        if (!steam_20260711_shipping_build && !steam_update_2_8_0_shipping_build)
+        // Steam public build 24396565 / update3.3.0, captured 2026-07-26.
+        // This build adds the Plump body type and moves the paint internals;
+        // retain an exact PE + .text identity instead of accepting nearby RVAs.
+        const bool steam_update_3_3_0_shipping_build =
+            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
+            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
+            nt.OptionalHeader.CheckSum == 0x0A7606F1u;
+        if (!steam_20260711_shipping_build &&
+            !steam_update_2_8_0_shipping_build &&
+            !steam_update_3_3_0_shipping_build)
         {
             out.failure = "main_module_build_identity_mismatch";
             return out;
         }
         static const auto text_file_identity = main_module_text_file_identity();
         const bool text_identity_matches =
-            text_file_identity.ok && text_file_identity.raw_size == 0x07AA2800u &&
-            ((steam_20260711_shipping_build &&
+            text_file_identity.ok &&
+            ((steam_update_3_3_0_shipping_build &&
+              text_file_identity.raw_size == 0x07AD2000u &&
+              text_file_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL) ||
+             (steam_20260711_shipping_build &&
+              text_file_identity.raw_size == 0x07AA2800u &&
               text_file_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL) ||
              (steam_update_2_8_0_shipping_build &&
+              text_file_identity.raw_size == 0x07AA2800u &&
               text_file_identity.fnv1a64 == 0x079EDD688D78E96BULL));
         if (!text_identity_matches)
         {
@@ -17744,25 +18477,45 @@ namespace
         }
 
         const std::uintptr_t ExpectedThunkRva =
-            steam_update_2_8_0_shipping_build ? 0x50E39A0 : 0x50E40E0;
+            steam_update_3_3_0_shipping_build
+                ? 0x512EB30
+                : (steam_update_2_8_0_shipping_build ? 0x50E39A0 : 0x50E40E0);
         const std::uintptr_t ExpectedImplementationRva =
-            steam_update_2_8_0_shipping_build ? 0x50FD9F0 : 0x50FBD80;
+            steam_update_3_3_0_shipping_build
+                ? 0x5158610
+                : (steam_update_2_8_0_shipping_build ? 0x50FD9F0 : 0x50FBD80);
         const std::uintptr_t ExpectedDecoderRva =
-            steam_update_2_8_0_shipping_build ? 0x5105740 : 0x5103A10;
+            steam_update_3_3_0_shipping_build
+                ? 0x5168C50
+                : (steam_update_2_8_0_shipping_build ? 0x5105740 : 0x5103A10);
         const std::uintptr_t ExpectedEnqueueInnerRva =
-            steam_update_2_8_0_shipping_build ? 0x50F5CF0 : 0x50F5EE0;
+            steam_update_3_3_0_shipping_build
+                ? 0x514BAF0
+                : (steam_update_2_8_0_shipping_build ? 0x50F5CF0 : 0x50F5EE0);
         const std::uintptr_t ExpectedCompactStrokeExpanderRva =
-            steam_update_2_8_0_shipping_build ? 0x50F63B0 : 0x50F65A0;
+            steam_update_3_3_0_shipping_build
+                ? 0x514C3F0
+                : (steam_update_2_8_0_shipping_build ? 0x50F63B0 : 0x50F65A0);
         const std::uintptr_t ExpectedSkeletalPreflightRva =
-            steam_update_2_8_0_shipping_build ? 0x50F5F20 : 0x50F6110;
+            steam_update_3_3_0_shipping_build
+                ? 0x5160660
+                : (steam_update_2_8_0_shipping_build ? 0x50F5F20 : 0x50F6110);
         const std::uintptr_t ExpectedComponentContextResolverRva =
-            steam_update_2_8_0_shipping_build ? 0x3AEACE0 : 0x3AEAF10;
+            steam_update_3_3_0_shipping_build
+                ? 0x3AEA200
+                : (steam_update_2_8_0_shipping_build ? 0x3AEACE0 : 0x3AEAF10);
         const std::uintptr_t ExpectedManagerResolverRva =
-            steam_update_2_8_0_shipping_build ? 0x50E8A70 : 0x50E9170;
+            steam_update_3_3_0_shipping_build
+                ? 0x5135B50
+                : (steam_update_2_8_0_shipping_build ? 0x50E8A70 : 0x50E9170);
         const std::uintptr_t ExpectedManagerEnqueueRva =
-            steam_update_2_8_0_shipping_build ? 0x510AD60 : 0x5109030;
+            steam_update_3_3_0_shipping_build
+                ? 0x5177000
+                : (steam_update_2_8_0_shipping_build ? 0x510AD60 : 0x5109030);
         const std::uintptr_t ExpectedQueueCoalescerRva =
-            steam_update_2_8_0_shipping_build ? 0x510AB60 : 0x5108E30;
+            steam_update_3_3_0_shipping_build
+                ? 0x5176E00
+                : (steam_update_2_8_0_shipping_build ? 0x510AB60 : 0x5108E30);
 
         std::vector<std::uintptr_t> thunks{};
         for (std::uintptr_t slot = 0; slot <= 0x180; slot += sizeof(std::uintptr_t))
@@ -17802,20 +18555,37 @@ namespace
                                    {0x44, 0x8B, 0x4B, 0xF8,
                                     0x41, 0x8B, 0xC1,
                                     0x8B, 0x4B, 0xFC}) ||
-            !internal_code_matches(implementation + 0xD5,
-                                   {0x41, 0x0B, 0xC8, 0x41, 0x0B, 0xC9, 0x74, 0x57}))
+            !(steam_update_3_3_0_shipping_build
+                  ? internal_code_matches(implementation + 0xD5,
+                                          {0x41, 0x0B, 0xC8, 0x41, 0x0B, 0xC9, 0x74, 0x56})
+                  : internal_code_matches(implementation + 0xD5,
+                                          {0x41, 0x0B, 0xC8, 0x41, 0x0B, 0xC9, 0x74, 0x57})))
         {
             out.failure = "local_packed_queue_vtable_implementation_mismatch";
             return out;
         }
         const auto decoder = internal_rel32_call_target(implementation + 0x1E);
-        const auto enqueue_inner = internal_rel32_call_target(implementation + 0x14D);
+        const auto enqueue_inner = internal_rel32_call_target(
+            implementation + (steam_update_3_3_0_shipping_build ? 0x14C : 0x14D));
         if (!address_in_main_module_code(decoder) || decoder - module.base != ExpectedDecoderRva ||
-            !internal_code_matches(decoder,
-                                   {0x4C, 0x89, 0x4C, 0x24, 0x20,
-                                    0x44, 0x89, 0x44, 0x24, 0x18,
-                                    0x53, 0x55, 0x56,
-                                    0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00}) ||
+            !(steam_update_3_3_0_shipping_build
+                  ? (internal_code_matches(decoder,
+                                           {0x44, 0x89, 0x44, 0x24, 0x18,
+                                            0x53, 0x55, 0x57, 0x41, 0x55, 0x41, 0x56,
+                                            0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00}) &&
+                     internal_code_matches(decoder + 0x6D,
+                                           {0x83, 0x7F, 0x08, 0x15}) &&
+                     // update3.3.0 accepts both legacy version 1 records and
+                     // extended BodyType-bearing version 2 records.
+                     internal_code_matches(decoder + 0x7A,
+                                           {0x0F, 0xB6, 0x02,
+                                            0x88, 0x44, 0x24, 0x33,
+                                            0xFE, 0xC8, 0x3C, 0x01}))
+                  : internal_code_matches(decoder,
+                                          {0x4C, 0x89, 0x4C, 0x24, 0x20,
+                                           0x44, 0x89, 0x44, 0x24, 0x18,
+                                           0x53, 0x55, 0x56,
+                                           0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00})) ||
             !address_in_main_module_code(enqueue_inner) ||
             enqueue_inner - module.base != ExpectedEnqueueInnerRva ||
             !internal_code_matches(enqueue_inner,
@@ -17827,6 +18597,30 @@ namespace
         }
         const auto compact_stroke_expander = internal_rel32_call_target(enqueue_inner + 0x8B);
         const auto skeletal_preflight = module.base + ExpectedSkeletalPreflightRva;
+        const bool skeletal_preflight_matches =
+            steam_update_3_3_0_shipping_build
+                ? (internal_code_matches(skeletal_preflight,
+                                         {0x48, 0x8B, 0xC4,
+                                          0x48, 0x89, 0x58, 0x08,
+                                          0x57,
+                                          0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00,
+                                          0x0F, 0x29, 0x70, 0xE8,
+                                          0x48, 0x8B, 0xF9}) &&
+                   internal_code_matches(skeletal_preflight + 0x21,
+                                         {0x80, 0x7A, 0x49, 0x00,
+                                          0x48, 0x8B, 0xDA}))
+                : (internal_code_matches(skeletal_preflight,
+                                         {0x48, 0x89, 0x5C, 0x24, 0x08,
+                                          0x57, 0x48, 0x83, 0xEC, 0x30,
+                                          0x80, 0x7A, 0x28, 0x00}) &&
+                   internal_code_matches(skeletal_preflight + 0x41,
+                                         {0xF2, 0x0F, 0x10, 0x80, 0x38, 0x01, 0x00, 0x00,
+                                          0xF2, 0x0F, 0x58, 0xC0}) &&
+                   internal_code_matches(skeletal_preflight + 0x57,
+                                         {0xF3, 0x0F, 0x10, 0x8B, 0xB4, 0x00, 0x00, 0x00,
+                                          0x0F, 0x57, 0xF6, 0x0F, 0x2F, 0xCE,
+                                          0x66, 0x0F, 0x5A, 0xD0, 0x77, 0x10,
+                                          0x0F, 0x28, 0xCA, 0xF3, 0x0F, 0x59, 0x4B, 0x68}));
         if (!address_in_main_module_code(compact_stroke_expander) ||
             compact_stroke_expander - module.base != ExpectedCompactStrokeExpanderRva ||
             !internal_code_matches(compact_stroke_expander,
@@ -17834,31 +18628,27 @@ namespace
                                     0x48, 0x89, 0x6C, 0x24, 0x10,
                                     0x48, 0x89, 0x74, 0x24, 0x18,
                                     0x48, 0x89, 0x7C, 0x24, 0x20}) ||
-            internal_rel32_call_target(compact_stroke_expander + 0x21F) != skeletal_preflight ||
+            internal_rel32_call_target(compact_stroke_expander +
+                                       (steam_update_3_3_0_shipping_build ? 0x22C : 0x21F)) != skeletal_preflight ||
             !address_in_main_module_code(skeletal_preflight) ||
-            !internal_code_matches(skeletal_preflight,
-                                   {0x48, 0x89, 0x5C, 0x24, 0x08,
-                                    0x57, 0x48, 0x83, 0xEC, 0x30,
-                                    0x80, 0x7A, 0x28, 0x00}) ||
-            !internal_code_matches(skeletal_preflight + 0x41,
-                                   {0xF2, 0x0F, 0x10, 0x80, 0x38, 0x01, 0x00, 0x00,
-                                    0xF2, 0x0F, 0x58, 0xC0}) ||
-            !internal_code_matches(skeletal_preflight + 0x57,
-                                   {0xF3, 0x0F, 0x10, 0x8B, 0xB4, 0x00, 0x00, 0x00,
-                                    0x0F, 0x57, 0xF6, 0x0F, 0x2F, 0xCE,
-                                    0x66, 0x0F, 0x5A, 0xD0, 0x77, 0x10,
-                                    0x0F, 0x28, 0xCA, 0xF3, 0x0F, 0x59, 0x4B, 0x68}))
+            !skeletal_preflight_matches)
         {
             out.failure = "local_packed_queue_stroke_preflight_mismatch";
             return out;
         }
         const auto component_context_resolver = internal_rel32_call_target(enqueue_inner + 0x175);
         const auto manager_resolver = internal_rel32_call_target(enqueue_inner + 0x182);
-        if (!internal_code_matches(enqueue_inner + 0x166,
-                                   {0x48, 0x8B, 0x87, 0xA8, 0x00, 0x00, 0x00,
-                                    0x48, 0x85, 0xC0,
-                                    0x75, 0x0D,
-                                    0x48, 0x8B, 0xCF}) ||
+        if (!(steam_update_3_3_0_shipping_build
+                  ? internal_code_matches(enqueue_inner + 0x166,
+                                          {0x48, 0x8B, 0x86, 0xA8, 0x00, 0x00, 0x00,
+                                           0x48, 0x85, 0xC0,
+                                           0x75, 0x0D,
+                                           0x48, 0x8B, 0xCE})
+                  : internal_code_matches(enqueue_inner + 0x166,
+                                          {0x48, 0x8B, 0x87, 0xA8, 0x00, 0x00, 0x00,
+                                           0x48, 0x85, 0xC0,
+                                           0x75, 0x0D,
+                                           0x48, 0x8B, 0xCF})) ||
             !address_in_main_module_code(component_context_resolver) ||
             component_context_resolver - module.base != ExpectedComponentContextResolverRva ||
             !address_in_main_module_code(manager_resolver) ||
@@ -17902,11 +18692,14 @@ namespace
             out.failure = "PaintAtUVWithBrush_unavailable";
             return out;
         }
-        if (safe_read<int>(paint_at_uv_with_brush_function + OffPropertiesSize, -1) != 0x60)
+        const auto observed_params_size =
+            safe_read<int>(paint_at_uv_with_brush_function + OffPropertiesSize, -1);
+        if (observed_params_size != 0x60 && observed_params_size != 0x68)
         {
             out.failure = "PaintAtUVWithBrush_params_size_mismatch";
             return out;
         }
+        const bool extended_body_type_param_layout = observed_params_size == 0x68;
 
         struct ExpectedParam
         {
@@ -17919,9 +18712,9 @@ namespace
         };
         std::array<ExpectedParam, 4> params{{
             {"uv", 0, 0x10},
-            {"channeldata", 0x10, 0x20},
-            {"brushsettings", 0x30, 0x28},
-            {"channel", 0x58, 0x01},
+            {"channeldata", 0x10, extended_body_type_param_layout ? 0x24 : 0x20},
+            {"brushsettings", extended_body_type_param_layout ? 0x38 : 0x30, 0x28},
+            {"channel", extended_body_type_param_layout ? 0x60 : 0x58, 0x01},
         }};
         int visited = 0;
         for (auto prop = safe_read<std::uintptr_t>(paint_at_uv_with_brush_function + OffChildProperties);
@@ -17984,11 +18777,22 @@ namespace
             nt.FileHeader.TimeDateStamp == 0x047BA867u &&
             nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
             nt.OptionalHeader.CheckSum == 0x0A7328BBu;
+        // Steam public build 24396565 / update3.3.0, captured 2026-07-26.
+        const bool steam_update_3_3_0_shipping_build =
+            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
+            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
+            nt.OptionalHeader.CheckSum == 0x0A7606F1u;
         if (!legacy_shipping_build &&
             !steam_20260711_shipping_build &&
-            !steam_update_2_8_0_shipping_build)
+            !steam_update_2_8_0_shipping_build &&
+            !steam_update_3_3_0_shipping_build)
         {
             out.failure = "main_module_build_identity_mismatch";
+            return out;
+        }
+        if (extended_body_type_param_layout != steam_update_3_3_0_shipping_build)
+        {
+            out.failure = "PaintAtUVWithBrush_build_param_layout_mismatch";
             return out;
         }
         static const auto text_file_identity = main_module_text_file_identity();
@@ -18001,25 +18805,36 @@ namespace
                                              text_file_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL) ||
                                             (steam_update_2_8_0_shipping_build &&
                                              text_file_identity.raw_size == 0x07AA2800u &&
-                                             text_file_identity.fnv1a64 == 0x079EDD688D78E96BULL));
+                                             text_file_identity.fnv1a64 == 0x079EDD688D78E96BULL) ||
+                                            (steam_update_3_3_0_shipping_build &&
+                                             text_file_identity.raw_size == 0x07AD2000u &&
+                                             text_file_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL));
         if (!text_identity_matches)
         {
             out.failure = "main_module_text_identity_mismatch";
             return out;
         }
 
-        const std::uintptr_t ExpectedThunkRva = steam_update_2_8_0_shipping_build
-                                                    ? 0x50E46E0
-                                                    : (steam_20260711_shipping_build ? 0x50E4E20 : 0x50E59E0);
-        const std::uintptr_t ExpectedImplRva = steam_update_2_8_0_shipping_build
-                                                   ? 0x5100700
-                                                   : (steam_20260711_shipping_build ? 0x50FEA90 : 0x50FF650);
-        const std::uintptr_t ExpectedConstructorRva = steam_update_2_8_0_shipping_build
-                                                          ? 0x50D9F60
-                                                          : (steam_20260711_shipping_build ? 0x50DA6A0 : 0x50DB260);
-        const std::uintptr_t ExpectedCommonRva = steam_update_2_8_0_shipping_build
-                                                     ? 0x50ED9C0
-                                                     : (steam_20260711_shipping_build ? 0x50EE0C0 : 0x50EEC80);
+        const std::uintptr_t ExpectedThunkRva = steam_update_3_3_0_shipping_build
+                                                    ? 0x512F880
+                                                    : (steam_update_2_8_0_shipping_build
+                                                           ? 0x50E46E0
+                                                           : (steam_20260711_shipping_build ? 0x50E4E20 : 0x50E59E0));
+        const std::uintptr_t ExpectedImplRva = steam_update_3_3_0_shipping_build
+                                                   ? 0x515C3E0
+                                                   : (steam_update_2_8_0_shipping_build
+                                                          ? 0x5100700
+                                                          : (steam_20260711_shipping_build ? 0x50FEA90 : 0x50FF650));
+        const std::uintptr_t ExpectedConstructorRva = steam_update_3_3_0_shipping_build
+                                                          ? 0x51255D0
+                                                          : (steam_update_2_8_0_shipping_build
+                                                                 ? 0x50D9F60
+                                                                 : (steam_20260711_shipping_build ? 0x50DA6A0 : 0x50DB260));
+        const std::uintptr_t ExpectedCommonRva = steam_update_3_3_0_shipping_build
+                                                     ? 0x5140540
+                                                     : (steam_update_2_8_0_shipping_build
+                                                            ? 0x50ED9C0
+                                                            : (steam_20260711_shipping_build ? 0x50EE0C0 : 0x50EEC80));
         std::vector<InternalNoResendRoute> matches{};
         for (std::uintptr_t slot = 0; slot <= 0x180; slot += sizeof(std::uintptr_t))
         {
@@ -18028,16 +18843,24 @@ namespace
             {
                 continue;
             }
-            if (!internal_code_matches(thunk,
-                                       {0x48, 0x89, 0x5C, 0x24, 0x08,
-                                        0x48, 0x89, 0x74, 0x24, 0x18,
-                                        0x48, 0x89, 0x7C, 0x24, 0x20,
-                                        0x55, 0x48, 0x8D, 0x6C, 0x24, 0xA9,
-                                        0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00}))
+            if (!(steam_update_3_3_0_shipping_build
+                      ? internal_code_matches(thunk,
+                                              {0x48, 0x89, 0x5C, 0x24, 0x08,
+                                               0x48, 0x89, 0x74, 0x24, 0x18,
+                                               0x48, 0x89, 0x7C, 0x24, 0x20,
+                                               0x55, 0x48, 0x8D, 0x6C, 0x24, 0xA9,
+                                               0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00})
+                      : internal_code_matches(thunk,
+                                              {0x48, 0x89, 0x5C, 0x24, 0x08,
+                                               0x48, 0x89, 0x74, 0x24, 0x18,
+                                               0x48, 0x89, 0x7C, 0x24, 0x20,
+                                               0x55, 0x48, 0x8D, 0x6C, 0x24, 0xA9,
+                                               0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00})))
             {
                 continue;
             }
-            const auto impl = internal_rel32_call_target(thunk + 0x1A2);
+            const auto impl = internal_rel32_call_target(
+                thunk + (steam_update_3_3_0_shipping_build ? 0x19E : 0x1A2));
             if (!address_in_main_module_code(impl) || impl - module.base != ExpectedImplRva ||
                 !internal_code_matches(impl,
                                        {0x48, 0x89, 0x5C, 0x24, 0x08,
@@ -18045,12 +18868,14 @@ namespace
                                         0x48, 0x89, 0x74, 0x24, 0x18,
                                         0x57, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,
                                         0x48, 0x8B, 0xE9}) ||
-                !internal_code_matches(impl + 0x38, {0x45, 0x33, 0xC0}))
+                !internal_code_matches(impl + (steam_update_3_3_0_shipping_build ? 0x33 : 0x38),
+                                       {0x45, 0x33, 0xC0}))
             {
                 continue;
             }
             const auto stroke_constructor = internal_rel32_call_target(impl + 0x28);
-            const auto common = internal_rel32_call_target(impl + 0x8B);
+            const auto common = internal_rel32_call_target(
+                impl + (steam_update_3_3_0_shipping_build ? 0x95 : 0x8B));
             if (!address_in_main_module_code(stroke_constructor) ||
                 !address_in_main_module_code(common) ||
                 stroke_constructor - module.base != ExpectedConstructorRva ||
@@ -18066,43 +18891,94 @@ namespace
                                        "xxx????xxxxxxxx????") ||
                 !internal_code_matches(stroke_constructor + 0x46,
                                        {0xC7, 0x41, 0x4C, 0xFF, 0xFF, 0xFF, 0xFF}) ||
-                !internal_code_matches(stroke_constructor + 0xEF,
-                                       {0xC6, 0x81, 0xB0, 0x00, 0x00, 0x00, 0x04}))
+                !(steam_update_3_3_0_shipping_build
+                      ? internal_code_matches(stroke_constructor + 0xF0,
+                                              {0xC6, 0x81, 0xB4, 0x00, 0x00, 0x00, 0x04})
+                      : internal_code_matches(stroke_constructor + 0xEF,
+                                              {0xC6, 0x81, 0xB0, 0x00, 0x00, 0x00, 0x04})))
             {
                 continue;
             }
-            if (!internal_code_matches(common,
-                                       {0x48, 0x8B, 0xC4, 0x55, 0x53, 0x57, 0x41, 0x57,
-                                        0x48, 0x8D, 0xA8, 0x18, 0xFF, 0xFF, 0xFF,
-                                        0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00}) ||
-                !internal_code_matches(common + 0x1D, {0x45, 0x0F, 0xB6, 0xF8}) ||
-                !internal_code_matches(common + 0x70,
-                                       {0x45, 0x0F, 0xB6, 0xC7, 0x48, 0x8B, 0xD3, 0x41, 0x80, 0xF0, 0x01}) ||
-                !internal_code_matches(common + 0xAF, {0x45, 0x0F, 0xB6, 0xCF}) ||
-                !internal_code_matches(common + 0x376,
-                                       {0x45, 0x84, 0xFF,
-                                        0x0F, 0x85, 0x1C, 0x01, 0x00, 0x00,
-                                        0x44, 0x38, 0xB3, 0x25, 0x01, 0x00, 0x00,
-                                        0x74, 0x11}) ||
-                !internal_code_matches(common + 0x399,
-                                       {0x44, 0x38, 0xB3, 0xAC, 0x01, 0x00, 0x00}) ||
-                !internal_code_matches(common + 0x16,
-                                       {0x80, 0xB9, 0xE8, 0x01, 0x00, 0x00, 0x00}) ||
-                !internal_code_matches(common + 0x723,
-                                       {0x83, 0xBB, 0x50, 0x03, 0x00, 0x00, 0x00}) ||
-                !internal_code_matches(common + 0x968,
-                                       {0x48, 0xFF, 0x83, 0xC8, 0x02, 0x00, 0x00}) ||
-                !internal_code_matches(common + 0x9AB, {0xC3}) ||
-                safe_read<std::uint8_t>(common + 0x379, 0) != 0x0F ||
-                safe_read<std::uint8_t>(common + 0x37A, 0) != 0x85)
+            const bool common_matches = steam_update_3_3_0_shipping_build
+                                            ? (internal_code_matches(
+                                                   common,
+                                                   {0x48, 0x8B, 0xC4, 0x55, 0x53, 0x57, 0x41, 0x57,
+                                                    0x48, 0x8D, 0xA8, 0xB8, 0xFE, 0xFF, 0xFF,
+                                                    0x48, 0x81, 0xEC, 0x28, 0x02, 0x00, 0x00}) &&
+                                               internal_code_matches(common + 0x1D, {0x45, 0x0F, 0xB6, 0xF8}) &&
+                                               internal_code_matches(
+                                                   common + 0x70,
+                                                   {0x45, 0x0F, 0xB6, 0xC7, 0x48, 0x8B, 0xD3,
+                                                    0x41, 0x80, 0xF0, 0x01}) &&
+                                               internal_code_matches(common + 0xAB, {0x45, 0x0F, 0xB6, 0xCF}) &&
+                                               internal_code_matches(
+                                                   common + 0x38B,
+                                                   {0x45, 0x84, 0xFF,
+                                                    0x0F, 0x85, 0x1C, 0x01, 0x00, 0x00,
+                                                    0x44, 0x38, 0xB3, 0x3D, 0x01, 0x00, 0x00,
+                                                    0x74, 0x11}) &&
+                                               internal_code_matches(
+                                                   common + 0x3AE,
+                                                   {0x44, 0x38, 0xB3, 0xE4, 0x01, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0x16,
+                                                   {0x80, 0xB9, 0x20, 0x02, 0x00, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0x85B,
+                                                   {0x83, 0xBB, 0x88, 0x03, 0x00, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0xBC1,
+                                                   {0x48, 0xFF, 0x83, 0x00, 0x03, 0x00, 0x00}) &&
+                                               internal_code_matches(common + 0xC28, {0xC3}))
+                                            : (internal_code_matches(
+                                                   common,
+                                                   {0x48, 0x8B, 0xC4, 0x55, 0x53, 0x57, 0x41, 0x57,
+                                                    0x48, 0x8D, 0xA8, 0x18, 0xFF, 0xFF, 0xFF,
+                                                    0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00}) &&
+                                               internal_code_matches(common + 0x1D, {0x45, 0x0F, 0xB6, 0xF8}) &&
+                                               internal_code_matches(
+                                                   common + 0x70,
+                                                   {0x45, 0x0F, 0xB6, 0xC7, 0x48, 0x8B, 0xD3,
+                                                    0x41, 0x80, 0xF0, 0x01}) &&
+                                               internal_code_matches(common + 0xAF, {0x45, 0x0F, 0xB6, 0xCF}) &&
+                                               internal_code_matches(
+                                                   common + 0x376,
+                                                   {0x45, 0x84, 0xFF,
+                                                    0x0F, 0x85, 0x1C, 0x01, 0x00, 0x00,
+                                                    0x44, 0x38, 0xB3, 0x25, 0x01, 0x00, 0x00,
+                                                    0x74, 0x11}) &&
+                                               internal_code_matches(
+                                                   common + 0x399,
+                                                   {0x44, 0x38, 0xB3, 0xAC, 0x01, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0x16,
+                                                   {0x80, 0xB9, 0xE8, 0x01, 0x00, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0x723,
+                                                   {0x83, 0xBB, 0x50, 0x03, 0x00, 0x00, 0x00}) &&
+                                               internal_code_matches(
+                                                   common + 0x968,
+                                                   {0x48, 0xFF, 0x83, 0xC8, 0x02, 0x00, 0x00}) &&
+                                               internal_code_matches(common + 0x9AB, {0xC3}));
+            if (!common_matches)
             {
                 continue;
             }
-            const auto true_branch_displacement = safe_read<std::int32_t>(common + 0x37B, 0);
+            const auto branch_instruction =
+                common + (steam_update_3_3_0_shipping_build ? 0x38E : 0x379);
+            if (safe_read<std::uint8_t>(branch_instruction, 0) != 0x0F ||
+                safe_read<std::uint8_t>(branch_instruction + 1, 0) != 0x85)
+            {
+                continue;
+            }
+            const auto true_branch_displacement = safe_read<std::int32_t>(branch_instruction + 2, 0);
             const auto true_branch_target = static_cast<std::uintptr_t>(
-                static_cast<std::intptr_t>(common + 0x37F) +
+                static_cast<std::intptr_t>(branch_instruction + 6) +
                 static_cast<std::intptr_t>(true_branch_displacement));
-            if (!address_in_main_module_code(true_branch_target) || true_branch_target != common + 0x49B)
+            const auto expected_true_branch_target =
+                common + (steam_update_3_3_0_shipping_build ? 0x4B0 : 0x49B);
+            if (!address_in_main_module_code(true_branch_target) ||
+                true_branch_target != expected_true_branch_target)
             {
                 continue;
             }
@@ -18130,6 +19006,15 @@ namespace
                                                               const sdk::FPaintStroke& source,
                                                               std::string& failure) -> bool
     {
+        const auto module = main_module_range();
+        const bool extended_body_type_layout =
+            module.base && common == module.base + 0x5140540;
+        const std::uintptr_t component_ready_offset =
+            extended_body_type_layout ? 0x220 : 0x1E8;
+        const std::uintptr_t triangle_cache_offset =
+            extended_body_type_layout ? 0x200 : 0x1C8;
+        const std::uintptr_t channel_target_base_offset =
+            extended_body_type_layout ? 0x170 : 0x148;
         const auto expected_thread_id = g_game_thread_id.load(std::memory_order_acquire);
         if (!expected_thread_id || GetCurrentThreadId() != expected_thread_id)
         {
@@ -18141,7 +19026,7 @@ namespace
             failure = "paint_component_unavailable";
             return false;
         }
-        if (safe_read<std::uint8_t>(component + 0x1E8, 0) == 0)
+        if (safe_read<std::uint8_t>(component + component_ready_offset, 0) == 0)
         {
             failure = "internal_no_resend_component_not_ready";
             return false;
@@ -18153,7 +19038,7 @@ namespace
             std::int32_t max{0};
         } triangle_cache{};
         if (!safe_copy(&triangle_cache,
-                       reinterpret_cast<const void*>(component + 0x1C8),
+                       reinterpret_cast<const void*>(component + triangle_cache_offset),
                        sizeof(triangle_cache)) ||
             !triangle_cache.data || triangle_cache.num <= 0 || triangle_cache.max < triangle_cache.num ||
             triangle_cache.max > 2'000'000)
@@ -18201,22 +19086,22 @@ namespace
         switch (source.TargetChannel)
         {
         case sdk::EPaintChannel::Albedo:
-            return require_channel_target(0x148, "albedo");
+            return require_channel_target(channel_target_base_offset, "albedo");
         case sdk::EPaintChannel::Metallic:
-            return require_channel_target(0x150, "metallic");
+            return require_channel_target(channel_target_base_offset + 0x08, "metallic");
         case sdk::EPaintChannel::Roughness:
-            return require_channel_target(0x158, "roughness");
+            return require_channel_target(channel_target_base_offset + 0x10, "roughness");
         case sdk::EPaintChannel::Height:
-            return require_channel_target(0x160, "height");
+            return require_channel_target(channel_target_base_offset + 0x18, "height");
         case sdk::EPaintChannel::All:
-            return require_channel_target(0x148, "albedo") &&
-                   require_channel_target(0x150, "metallic") &&
-                   require_channel_target(0x158, "roughness") &&
-                   require_channel_target(0x160, "height");
+            return require_channel_target(channel_target_base_offset, "albedo") &&
+                   require_channel_target(channel_target_base_offset + 0x08, "metallic") &&
+                   require_channel_target(channel_target_base_offset + 0x10, "roughness") &&
+                   require_channel_target(channel_target_base_offset + 0x18, "height");
         case sdk::EPaintChannel::AlbedoMetallicRoughness:
-            return require_channel_target(0x148, "albedo") &&
-                   require_channel_target(0x150, "metallic") &&
-                   require_channel_target(0x158, "roughness");
+            return require_channel_target(channel_target_base_offset, "albedo") &&
+                   require_channel_target(channel_target_base_offset + 0x08, "metallic") &&
+                   require_channel_target(channel_target_base_offset + 0x10, "roughness");
         default:
             failure = "internal_no_resend_target_channel_unsupported";
             return false;
@@ -18245,6 +19130,13 @@ namespace
                       "FPaintStroke must remain trivially copyable");
         static_assert(std::is_trivially_destructible_v<sdk::FPaintStroke>,
                       "FPaintStroke must remain trivially destructible");
+        const auto module = main_module_range();
+        const bool extended_body_type_layout =
+            module.base && common == module.base + 0x5140540;
+        const std::uintptr_t target_channel_offset =
+            extended_body_type_layout ? 0xB4 : offsetof(sdk::FPaintStroke, TargetChannel);
+        const std::uintptr_t dispatch_count_offset =
+            extended_body_type_layout ? 0x300 : 0x2C8;
         exception_raised = false;
         common_returned = false;
         if (!sdk_validate_internal_common_no_resend_preconditions(component,
@@ -18261,7 +19153,7 @@ namespace
         alignas(16) std::array<std::uint8_t, 0xE0> storage{};
         auto* const storage_stroke = reinterpret_cast<sdk::FPaintStroke*>(storage.data());
         bool constructor_return_mismatch = false;
-        const auto dispatch_count_before = safe_read<std::int64_t>(component + 0x2C8,
+        const auto dispatch_count_before = safe_read<std::int64_t>(component + dispatch_count_offset,
                                                                    std::numeric_limits<std::int64_t>::min());
         g_active_ue_calls.fetch_add(1);
         __try
@@ -18273,10 +19165,19 @@ namespace
             }
             else
             {
-                constructed->Uv = source.Uv;
-                constructed->ChannelData = source.ChannelData;
-                constructed->BrushSettings = source.BrushSettings;
-                constructed->TargetChannel = source.TargetChannel;
+                // update3.3.0 inserts a four-byte BodyType after ChannelData.
+                // Preserve the constructor's native default for that new field
+                // and write the logical bridge fields at their verified offsets.
+                std::memcpy(storage.data() + offsetof(sdk::FPaintStroke, Uv),
+                            &source.Uv,
+                            sizeof(source.Uv));
+                std::memcpy(storage.data() + offsetof(sdk::FPaintStroke, ChannelData),
+                            &source.ChannelData,
+                            sizeof(source.ChannelData));
+                std::memcpy(storage.data() + offsetof(sdk::FPaintStroke, BrushSettings),
+                            &source.BrushSettings,
+                            sizeof(source.BrushSettings));
+                storage[target_channel_offset] = static_cast<std::uint8_t>(source.TargetChannel);
                 reinterpret_cast<CommonFn>(common)(reinterpret_cast<void*>(component), constructed, true);
                 common_returned = true;
             }
@@ -18301,7 +19202,7 @@ namespace
             failure = "internal_common_no_resend_did_not_return";
             return false;
         }
-        const auto dispatch_count_after = safe_read<std::int64_t>(component + 0x2C8,
+        const auto dispatch_count_after = safe_read<std::int64_t>(component + dispatch_count_offset,
                                                                   std::numeric_limits<std::int64_t>::min());
         if (dispatch_count_before == std::numeric_limits<std::int64_t>::min() ||
             dispatch_count_after != dispatch_count_before + 1)
@@ -18328,14 +19229,45 @@ namespace
             return false;
         }
         const int params_size = safe_read<int>(function + OffPropertiesSize, 0);
-        if (params_size != static_cast<int>(sizeof(sdk::RuntimePaintableComponent_PaintAtUVWithBrush)))
+        if (params_size == static_cast<int>(sizeof(sdk::RuntimePaintableComponent_PaintAtUVWithBrush)))
+        {
+            sdk::RuntimePaintableComponent_PaintAtUVWithBrush params{};
+            params.Uv = stroke.Uv;
+            params.ChannelData = stroke.ChannelData;
+            params.BrushSettings = stroke.BrushSettings;
+            params.Channel = stroke.TargetChannel;
+            return process_event(component, function, reinterpret_cast<std::uint8_t*>(&params), failure);
+        }
+        if (params_size != 0x68)
         {
             failure = "PaintAtUVWithBrush_params_size_mismatch:" + std::to_string(params_size);
             return false;
         }
-        sdk::RuntimePaintableComponent_PaintAtUVWithBrush params{};
+        struct ExtendedPaintChannelData
+        {
+            sdk::FPaintChannelData Legacy{};
+            std::int32_t BodyType{0};
+        };
+        struct ExtendedPaintAtUvParams
+        {
+            sdk::FVector2D Uv{};
+            ExtendedPaintChannelData ChannelData{};
+            std::uint8_t Pad_34[0x4]{};
+            sdk::FRuntimeBrushSettings BrushSettings{};
+            sdk::EPaintChannel Channel{sdk::EPaintChannel::Albedo};
+            std::uint8_t Pad_61[0x7]{};
+        };
+        static_assert(sizeof(ExtendedPaintChannelData) == 0x24,
+                      "extended paint channel layout mismatch");
+        static_assert(offsetof(ExtendedPaintAtUvParams, BrushSettings) == 0x38,
+                      "extended brush settings offset mismatch");
+        static_assert(offsetof(ExtendedPaintAtUvParams, Channel) == 0x60,
+                      "extended target channel offset mismatch");
+        static_assert(sizeof(ExtendedPaintAtUvParams) == 0x68,
+                      "extended PaintAtUVWithBrush params layout mismatch");
+        ExtendedPaintAtUvParams params{};
         params.Uv = stroke.Uv;
-        params.ChannelData = stroke.ChannelData;
+        params.ChannelData.Legacy = stroke.ChannelData;
         params.BrushSettings = stroke.BrushSettings;
         params.Channel = stroke.TargetChannel;
         return process_event(component, function, reinterpret_cast<std::uint8_t*>(&params), failure);
@@ -20639,6 +21571,8 @@ namespace
                              "\"supported_native_apply_modes\":[\"mesh_first_paint\"]");
     }
 
+    #include "bridge_true_flight.inc"
+
     auto drain_paint_jobs_on_game_thread() -> void
     {
         const auto expected_thread_id = g_game_thread_id.load();
@@ -20646,6 +21580,7 @@ namespace
         {
             return;
         }
+        drain_true_flight_jobs_on_game_thread();
         std::vector<std::shared_ptr<QueuedPaintJob>> jobs{};
         {
             std::lock_guard<std::mutex> lock(g_paint_jobs_mutex);
@@ -20696,6 +21631,61 @@ namespace
         }
 
         tick_mesh_first_batch_async_job();
+    }
+
+    enum class SharedGameThreadDispatchResult : int
+    {
+        Skipped = 0,
+        Completed = 1,
+        Faulted = 2,
+    };
+
+    auto drain_paint_jobs_on_game_thread_noexcept() noexcept -> bool
+    {
+        try
+        {
+            drain_paint_jobs_on_game_thread();
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    auto run_shared_game_thread_dispatch(bool consumed_posted_message)
+        -> SharedGameThreadDispatchResult
+    {
+        if (!g_shared_dispatch_state.try_enter())
+        {
+            if (consumed_posted_message)
+            {
+                g_shared_dispatch_state.request_repost();
+            }
+            return SharedGameThreadDispatchResult::Skipped;
+        }
+
+        bool completed = false;
+        g_active_paint_dispatches.fetch_add(1, std::memory_order_acq_rel);
+        __try
+        {
+            completed = drain_paint_jobs_on_game_thread_noexcept();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            completed = false;
+        }
+        g_active_paint_dispatches.fetch_sub(1, std::memory_order_acq_rel);
+        const bool repost = g_shared_dispatch_state.leave();
+        if (repost)
+        {
+            // A nested WH_GETMESSAGE callback consumed the coalesced wakeup
+            // while this owner was active. Repost only after releasing the
+            // guard so queued work cannot be swallowed or drain reentrantly.
+            post_paint_dispatch_message();
+        }
+        return completed ? SharedGameThreadDispatchResult::Completed
+                         : SharedGameThreadDispatchResult::Faulted;
     }
 
     auto fail_paint_dispatch_after_exception() -> void
@@ -20749,7 +21739,7 @@ namespace
     void __fastcall hooked_process_event(void* object, void* function, void* params)
     {
         g_active_hook_callbacks.fetch_add(1);
-        const auto original = g_original_process_event.load();
+        const auto original = g_original_process_event.load(std::memory_order_acquire);
         AutoEventWatchEntry* queue_delta_entry = nullptr;
         EventWatchQueuedBatchesSnapshot queued_batches_before{};
         if (function && params)
@@ -20804,29 +21794,27 @@ namespace
             {
             }
         }
-        if (!g_inside_process_event_hook)
+        if (run_shared_game_thread_dispatch(false) ==
+            SharedGameThreadDispatchResult::Faulted)
         {
-            g_inside_process_event_hook = true;
-            bool dispatch_faulted = false;
-            g_active_paint_dispatches.fetch_add(1, std::memory_order_acq_rel);
-            __try
-            {
-                drain_paint_jobs_on_game_thread();
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                dispatch_faulted = true;
-            }
-            g_active_paint_dispatches.fetch_sub(1, std::memory_order_acq_rel);
-            g_inside_process_event_hook = false;
-            if (dispatch_faulted)
-            {
-                fail_paint_dispatch_after_exception();
-            }
+            fail_true_flight_dispatch_after_exception();
+            fail_paint_dispatch_after_exception();
         }
         if (original)
         {
+            // MoveMent updates the pawn's CurrentMovementVelocity, which the
+            // Blueprint consumes while producing its derived Mover input.
+            // Keep our injected hot paths in independent SEH boundaries. The
+            // original UE call deliberately remains outside them: only faults
+            // in True Flight are converted into fail-closed restoration state.
+            true_flight_observe_network_before_seh_guarded(object, function, params);
+            true_flight_before_on_produce_input_seh_guarded(object, function, params);
             reinterpret_cast<ProcessEventFn>(original)(object, function, params);
+            true_flight_observe_network_after_seh_guarded(object, function);
+            // The Blueprint returns a fresh collection whose last entry is its
+            // MyClimbingInputBatch. Patch that authoritative return value only
+            // after the original event has built it.
+            true_flight_after_on_produce_input_seh_guarded(object, function, params);
         }
         if (queue_delta_entry && queued_batches_before.valid)
         {
@@ -20868,19 +21856,10 @@ namespace
             if (msg && msg->message == PaintDispatchMessage)
             {
                 g_paint_dispatch_message_pending.store(false, std::memory_order_release);
-                bool dispatch_faulted = false;
-                g_active_paint_dispatches.fetch_add(1, std::memory_order_acq_rel);
-                __try
+                if (run_shared_game_thread_dispatch(true) ==
+                    SharedGameThreadDispatchResult::Faulted)
                 {
-                    drain_paint_jobs_on_game_thread();
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
-                {
-                    dispatch_faulted = true;
-                }
-                g_active_paint_dispatches.fetch_sub(1, std::memory_order_acq_rel);
-                if (dispatch_faulted)
-                {
+                    fail_true_flight_dispatch_after_exception();
                     fail_paint_dispatch_after_exception();
                 }
             }
@@ -21062,14 +22041,16 @@ namespace
                                      "a previous paint job is still draining");
             }
         }
+        g_paint_dispatch_lane_required.store(true, std::memory_order_release);
         std::string failure{};
         if (!install_process_event_hook(failure))
         {
+            release_paint_dispatch_lane();
             return response_json(false, failure.c_str(), 0, 1, failure);
         }
         if (!g_accepting_bridge_commands.load(std::memory_order_acquire))
         {
-            uninstall_message_hook();
+            release_paint_dispatch_lane();
             return response_json(false,
                                  "bridge_stopping",
                                  0,
@@ -21078,7 +22059,7 @@ namespace
         }
         if (paint_request_cancel_latched())
         {
-            uninstall_message_hook();
+            release_paint_dispatch_lane();
             return latched_paint_request_cancel_response();
         }
         auto job = std::make_shared<QueuedPaintJob>();
@@ -21102,12 +22083,12 @@ namespace
         }
         if (cancelled_before_queue)
         {
-            uninstall_message_hook();
+            release_paint_dispatch_lane();
             return latched_paint_request_cancel_response();
         }
         if (!admitted)
         {
-            uninstall_message_hook();
+            release_paint_dispatch_lane();
             return response_json(false,
                                  "bridge_stopping",
                                  0,
@@ -21136,7 +22117,7 @@ namespace
             }
             if (uninstall_hook)
             {
-                uninstall_message_hook();
+                release_paint_dispatch_lane();
             }
             return response;
         };
@@ -22446,6 +23427,7 @@ namespace
         // new identity.  The writer snapshots that identity by value, so no old
         // generation can wake and overwrite the new artifact.
         g_accepting_bridge_commands.store(false, std::memory_order_release);
+        true_flight_close_public_admission_and_cancel();
         // A paint TCP handler may have passed its first admission check but not
         // yet created a QueuedPaintJob. Latch that in-flight admission before
         // the caller sweeps queued/executing work so it cannot enqueue after the
@@ -22468,6 +23450,17 @@ namespace
         const bool lifecycle_control = request_type == "cancel_paint" || request_type == "shutdown";
         if (!lifecycle_control && !g_accepting_bridge_commands.load(std::memory_order_acquire))
         {
+            if (request_type == "true_flight_set" ||
+                request_type == "true_flight_status" ||
+                request_type == "true_flight_heartbeat")
+            {
+                return response_json(false,
+                                     "bridge_stopping",
+                                     0,
+                                     1,
+                                     "bridge is stopping and rejected the true flight command",
+                                     true_flight_atomic_metadata());
+            }
             return response_json(false,
                                  "bridge_stopping",
                                  0,
@@ -22486,7 +23479,7 @@ namespace
         }
         if (request_type == "capabilities")
         {
-            std::string commands = "[\"ping\",\"capabilities\",\"paint_full_route\",\"paint_replication_probe\",\"paint_replication_pressure_probe\",\"paint_replication_texture_probe\",\"paint_packed_replay_probe\",\"module_process_memory_allocate\",\"module_process_memory_read\",\"module_process_memory_write\",\"module_process_memory_protect\",\"module_process_memory_inject\",\"module_process_memory_free\",\"cancel_paint\",\"shutdown\"]";
+            std::string commands = "[\"ping\",\"capabilities\",\"paint_full_route\",\"paint_replication_probe\",\"paint_replication_pressure_probe\",\"paint_replication_texture_probe\",\"paint_packed_replay_probe\",\"true_flight_set\",\"true_flight_status\",\"true_flight_heartbeat\",\"module_process_memory_allocate\",\"module_process_memory_read\",\"module_process_memory_write\",\"module_process_memory_protect\",\"module_process_memory_inject\",\"module_process_memory_free\",\"cancel_paint\",\"shutdown\"]";
             return std::string("{\"success\":true,\"stage\":\"capabilities\",\"applied\":0,\"failures\":0,") +
                    "\"message\":\"ok\",\"timing_ms\":{}," +
                    "\"metadata\":{\"commands\":" + commands + "," +
@@ -22499,6 +23492,13 @@ namespace
                    "\"local_paint_used\":true," +
                    "\"paint_at_uv_with_brush_used\":false," +
                    "\"internal_no_resend_local_apply\":true," +
+                   "\"true_flight\":true," +
+                   "\"true_flight_replication_route\":\"mover_suggested_movement_mode_input\"," +
+                   "\"true_flight_network_backend_observer\":true," +
+                   "\"true_flight_server_acceptance\":\"local_or_remote_authoritative_mode\"," +
+                   "\"true_flight_legacy_server_rpc_used\":false," +
+                   "\"true_flight_online_verification_supported\":true," +
+                   "\"true_flight_online_verified\":false," +
                    "\"replication\":\"server_paint_batch\"," +
                    "\"multiplayer_replicated\":true," +
                    "\"module_process_memory_max_transfer_bytes\":" +
@@ -22518,6 +23518,12 @@ namespace
             request_type == "module_process_memory_free")
         {
             return handle_module_process_memory_request(request_type, line);
+        }
+        if (request_type == "true_flight_set" ||
+            request_type == "true_flight_status" ||
+            request_type == "true_flight_heartbeat")
+        {
+            return handle_true_flight_request(request_type, line);
         }
         if (request_type == "cancel_paint")
         {
@@ -22545,6 +23551,11 @@ namespace
             // request which already passed it remains covered by the request
             // lease checked in wait_for_paint_pipeline_quiescent().
             request_bridge_stop();
+            // Internal restoration dispatch remains available after public
+            // command admission closes. This ordering prevents a concurrently
+            // accepted enable command from racing the final restore.
+            const bool true_flight_restored =
+                true_flight_restore_before_bridge_teardown(std::chrono::milliseconds(2500));
             const bool paint_request_was_in_progress =
                 g_paint_request_in_progress.load(std::memory_order_acquire);
             const int cancelled_active = cancel_executing_paint_jobs("shutdown");
@@ -22563,11 +23574,39 @@ namespace
                                      "\"cancelled_active_paint_jobs\":" + std::to_string(cancelled_active) +
                                          ",\"cancelled_queued_paint_jobs\":" + std::to_string(cancelled_queued) +
                                          ",\"paint_request_was_in_progress\":" +
-                                         std::string(json_bool(paint_request_was_in_progress)) +
-                                         ",\"active_paint_quiescent\":false");
+                                          std::string(json_bool(paint_request_was_in_progress)) +
+                                          ",\"active_paint_quiescent\":false" +
+                                          ",\"true_flight_restored\":" + std::string(json_bool(true_flight_restored)));
             }
-            uninstall_process_event_hook();
-            const bool callbacks_quiescent = wait_for_hook_callbacks_quiescent(std::chrono::milliseconds(500));
+            const bool hooks_removed = uninstall_process_event_hook();
+            const bool callbacks_quiescent = hooks_removed &&
+                                             wait_for_hook_callbacks_quiescent(
+                                                 std::chrono::milliseconds(500));
+            if (!hooks_removed)
+            {
+                std::size_t hook_slots_remaining = 0;
+                {
+                    std::lock_guard<std::mutex> hook_lock(g_hook_mutex);
+                    hook_slots_remaining = g_process_event_hook_slots.size();
+                }
+                return response_json(false,
+                                     "shutdown_hook_remove_failed",
+                                     0,
+                                     1,
+                                     "bridge shutdown could not confirm removal of every owned hook",
+                                     "\"cancelled_active_paint_jobs\":" + std::to_string(cancelled_active) +
+                                         ",\"cancelled_queued_paint_jobs\":" + std::to_string(cancelled_queued) +
+                                         ",\"active_paint_quiescent\":true" +
+                                         ",\"hooks_removed\":false" +
+                                         ",\"hook_slots_remaining\":" +
+                                         std::to_string(hook_slots_remaining) +
+                                         ",\"hook_remove_win32\":" +
+                                         std::to_string(g_hook_teardown_last_error.load(
+                                             std::memory_order_acquire)) +
+                                         ",\"hook_callbacks_quiescent\":false" +
+                                         ",\"true_flight_restored\":" +
+                                         std::string(json_bool(true_flight_restored)));
+            }
             if (!callbacks_quiescent)
             {
                 return response_json(false,
@@ -22579,8 +23618,24 @@ namespace
                                          ",\"cancelled_queued_paint_jobs\":" + std::to_string(cancelled_queued) +
                                          ",\"paint_request_was_in_progress\":" +
                                          std::string(json_bool(paint_request_was_in_progress)) +
+                                          ",\"active_paint_quiescent\":true" +
+                                          ",\"hooks_removed\":true" +
+                                          ",\"hook_callbacks_quiescent\":false" +
+                                          ",\"true_flight_restored\":" + std::string(json_bool(true_flight_restored)));
+            }
+            if (!true_flight_restored)
+            {
+                return response_json(false,
+                                     "shutdown_true_flight_restore_unconfirmed",
+                                     0,
+                                     1,
+                                     "bridge shutdown completed teardown but could not confirm the original movement mode",
+                                     "\"cancelled_active_paint_jobs\":" + std::to_string(cancelled_active) +
+                                         ",\"cancelled_queued_paint_jobs\":" + std::to_string(cancelled_queued) +
                                          ",\"active_paint_quiescent\":true" +
-                                         ",\"hook_callbacks_quiescent\":false");
+                                         ",\"hooks_removed\":true" +
+                                         ",\"hook_callbacks_quiescent\":true" +
+                                         ",\"true_flight_restored\":false");
             }
             return response_json(true,
                                  "shutdown",
@@ -22591,8 +23646,10 @@ namespace
                                      ",\"cancelled_queued_paint_jobs\":" + std::to_string(cancelled_queued) +
                                      ",\"paint_request_was_in_progress\":" +
                                      std::string(json_bool(paint_request_was_in_progress)) +
-                                     ",\"active_paint_quiescent\":true" +
-                                     ",\"hook_callbacks_quiescent\":true");
+                                       ",\"active_paint_quiescent\":true" +
+                                       ",\"hooks_removed\":true" +
+                                       ",\"hook_callbacks_quiescent\":true" +
+                                      ",\"true_flight_restored\":" + std::string(json_bool(true_flight_restored)));
         }
         if (request_type == "paint_full_route")
         {
@@ -22697,6 +23754,7 @@ namespace
             std::thread(handle_bridge_client, client).detach();
         }
         g_accepting_bridge_commands.store(false, std::memory_order_release);
+        true_flight_close_public_admission_and_cancel();
         // A listener failure follows the same admission-close rule as an
         // explicit shutdown: a handler already between transport acceptance
         // and QueuedPaintJob creation must not enqueue after the sweep below.
@@ -22728,17 +23786,41 @@ namespace
         while (!wait_for_paint_pipeline_quiescent(std::chrono::seconds(1), "bridge_stopping"))
         {
         }
+        // Listener failure and transport loss take the same dead-man path as an
+        // explicit shutdown. Give the game several produced-input frames to
+        // submit the snapshotted movement mode before hooks are removed.
+        const bool background_true_flight_restored =
+            true_flight_restore_before_bridge_teardown(std::chrono::milliseconds(2500));
         stop_auto_event_watch_and_join();
         WSACleanup();
-        uninstall_process_event_hook();
-        while (!wait_for_hook_callbacks_quiescent(std::chrono::seconds(1)))
+        bool background_hooks_removed = false;
+        for (int attempt = 0; attempt < 3 && !background_hooks_removed; ++attempt)
         {
+            background_hooks_removed = uninstall_process_event_hook();
+            if (!background_hooks_removed)
+            {
+                Sleep(25);
+            }
         }
+        const bool background_callbacks_quiescent = background_hooks_removed &&
+                                                    wait_for_hook_callbacks_quiescent(
+                                                        std::chrono::seconds(1));
+        const bool background_teardown_confirmed = background_true_flight_restored &&
+                                                   background_hooks_removed &&
+                                                   background_callbacks_quiescent;
         reset_auto_event_watch_state();
         {
             std::lock_guard<std::mutex> start_lock(g_bridge_start_mutex);
             g_bound_port.store(0);
-            if (g_bridge_state.load() != BRIDGE_RUNTIME_FAILED)
+            if (!background_teardown_confirmed)
+            {
+                g_bridge_state.store(BRIDGE_RUNTIME_FAILED);
+                g_bridge_last_win32.store(
+                    background_hooks_removed
+                        ? ERROR_INVALID_STATE
+                        : g_hook_teardown_last_error.load(std::memory_order_acquire));
+            }
+            else if (g_bridge_state.load() != BRIDGE_RUNTIME_FAILED)
             {
                 g_bridge_state.store(BRIDGE_RUNTIME_STOPPED);
             }
@@ -22803,6 +23885,7 @@ namespace
         g_bridge_last_win32.store(winsock_error != 0 ? winsock_error : win32_error);
         g_bridge_state.store(BRIDGE_RUNTIME_FAILED);
         g_accepting_bridge_commands.store(false, std::memory_order_release);
+        g_true_flight_public_admission.store(false, std::memory_order_release);
         g_running.store(false);
         g_bridge_thread_done.store(true);
         write_start_result(remote_block, input, state, 0, win32_error, winsock_error);
@@ -22924,6 +24007,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI BridgeStartV1(void* remote_block)
     g_bridge_thread_done.store(false);
     g_running.store(true);
     g_accepting_bridge_commands.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(g_true_flight_lifecycle_mutex);
+        g_true_flight_public_admission.store(true, std::memory_order_release);
+    }
     g_bridge_started.store(true);
     try
     {
@@ -22933,6 +24020,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BridgeStartV1(void* remote_block)
     {
         g_bridge_started.store(false);
         g_accepting_bridge_commands.store(false, std::memory_order_release);
+        g_true_flight_public_admission.store(false, std::memory_order_release);
         g_running.store(false);
         if (g_listener.exchange(INVALID_SOCKET) == listener)
         {

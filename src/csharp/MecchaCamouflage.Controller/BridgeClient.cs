@@ -13,7 +13,407 @@ public sealed record BridgeReply(
     int? ProcessId = null,
     Guid? InstanceId = null,
     string? BridgeHash = null,
-    uint? ProtocolVersion = null);
+    uint? ProtocolVersion = null,
+    bool? TrueFlightRestored = null);
+
+public sealed record TrueFlightNativeStatus(
+    bool Enabled,
+    bool Restoring,
+    bool RestoreConfirmed,
+    bool NetworkBackendReady,
+    bool NetworkSessionDetected,
+    bool NetworkTransportObserved,
+    bool ServerReplyObserved,
+    bool ServerAccepted,
+    string ServerAcceptance,
+    bool OnlineVerified,
+    string AuthorityConfirmation,
+    string ReplicationRoute,
+    bool NetworkPayloadSchemaValid,
+    bool ExactFlyingInputSubmitted,
+    int OutboundFlyingServerFrame,
+    int AuthoritativeFlyingServerFrame,
+    bool AuthoritativeConfirmationFresh)
+{
+    public const string ExpectedReplicationRoute = "mover_suggested_movement_mode_input";
+    public const string AcceptanceNotObserved = "not_observed";
+    public const string AcceptanceRemoteReplyUnconfirmed = "remote_reply_observed_unconfirmed";
+    public const string AcceptanceLocalAuthorityConfirmed = "local_authority_mode_confirmed";
+    public const string AcceptanceRemoteServerModeConfirmed = "remote_server_mode_confirmed";
+
+    public static TrueFlightNativeStatus Unknown { get; } = new(
+        Enabled: false,
+        Restoring: false,
+        RestoreConfirmed: false,
+        NetworkBackendReady: false,
+        NetworkSessionDetected: false,
+        NetworkTransportObserved: false,
+        ServerReplyObserved: false,
+        ServerAccepted: false,
+        ServerAcceptance: AcceptanceNotObserved,
+        OnlineVerified: false,
+        AuthorityConfirmation: "unknown",
+        ReplicationRoute: "unknown",
+        NetworkPayloadSchemaValid: false,
+        ExactFlyingInputSubmitted: false,
+        OutboundFlyingServerFrame: -1,
+        AuthoritativeFlyingServerFrame: -1,
+        AuthoritativeConfirmationFresh: false);
+
+    public static TrueFlightNativeStatus Restored { get; } = Unknown with
+    {
+        RestoreConfirmed = true
+    };
+
+    public bool IsRestored => !Enabled && !Restoring && RestoreConfirmed;
+
+    public bool LocalAuthorityAcceptanceConfirmed =>
+        Enabled &&
+        NetworkBackendReady &&
+        NetworkSessionDetected &&
+        ServerAccepted &&
+        !OnlineVerified &&
+        string.Equals(
+            ServerAcceptance,
+            AcceptanceLocalAuthorityConfirmed,
+            StringComparison.Ordinal) &&
+        string.Equals(
+            AuthorityConfirmation,
+            AcceptanceLocalAuthorityConfirmed,
+            StringComparison.Ordinal);
+
+    public bool RemoteOnlineAcceptanceConfirmed =>
+        Enabled &&
+        NetworkBackendReady &&
+        NetworkPayloadSchemaValid &&
+        NetworkSessionDetected &&
+        NetworkTransportObserved &&
+        ExactFlyingInputSubmitted &&
+        OutboundFlyingServerFrame >= 0 &&
+        ServerReplyObserved &&
+        AuthoritativeFlyingServerFrame > OutboundFlyingServerFrame &&
+        AuthoritativeConfirmationFresh &&
+        ServerAccepted &&
+        OnlineVerified &&
+        string.Equals(
+            ServerAcceptance,
+            AcceptanceRemoteServerModeConfirmed,
+            StringComparison.Ordinal) &&
+        string.Equals(
+            AuthorityConfirmation,
+            AcceptanceRemoteServerModeConfirmed,
+            StringComparison.Ordinal);
+
+    public bool AuthoritativeAcceptanceConfirmed =>
+        LocalAuthorityAcceptanceConfirmed || RemoteOnlineAcceptanceConfirmed;
+}
+
+public static class TrueFlightProtocol
+{
+    private static readonly string[] RequiredStatusFields =
+    [
+        "enabled",
+        "restoring",
+        "restore_confirmed",
+        "network_backend_ready",
+        "network_session_detected",
+        "network_transport_observed",
+        "server_reply_observed",
+        "server_accepted",
+        "server_acceptance",
+        "online_verified",
+        "authority_confirmation",
+        "replication_route",
+        "network_payload_schema_valid",
+        "exact_flying_input_submitted",
+        "outbound_flying_server_frame",
+        "authoritative_flying_server_frame",
+        "authoritative_confirmation_fresh"
+    ];
+
+    public static bool TryReadStatus(
+        BridgeReply reply,
+        out TrueFlightNativeStatus status,
+        out string error)
+    {
+        status = TrueFlightNativeStatus.Unknown;
+        error = "";
+        if (!reply.Ok || !reply.Success)
+        {
+            error = string.IsNullOrWhiteSpace(reply.Message)
+                ? "The native True Flight request failed."
+                : reply.Message;
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(reply.Raw);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                root.EnumerateObject().Count(property => property.NameEquals("metadata")) != 1 ||
+                !root.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object)
+            {
+                error = "The native True Flight response did not contain one strict metadata object.";
+                return false;
+            }
+
+            foreach (var field in RequiredStatusFields)
+            {
+                if (metadata.EnumerateObject().Count(property => property.NameEquals(field)) != 1)
+                {
+                    error = $"The native True Flight response did not contain exactly one metadata.{field} field.";
+                    return false;
+                }
+            }
+
+            if (!TryReadStrictBoolean(metadata, "enabled", out var enabled) ||
+                !TryReadStrictBoolean(metadata, "restoring", out var restoring) ||
+                !TryReadStrictBoolean(metadata, "restore_confirmed", out var restoreConfirmed) ||
+                !TryReadStrictBoolean(metadata, "network_backend_ready", out var networkBackendReady) ||
+                !TryReadStrictBoolean(metadata, "network_session_detected", out var networkSessionDetected) ||
+                !TryReadStrictBoolean(metadata, "network_transport_observed", out var networkTransportObserved) ||
+                !TryReadStrictBoolean(metadata, "server_reply_observed", out var serverReplyObserved) ||
+                !TryReadStrictBoolean(metadata, "server_accepted", out var serverAccepted) ||
+                !TryReadStrictString(metadata, "server_acceptance", out var serverAcceptance) ||
+                !TryReadStrictBoolean(metadata, "online_verified", out var onlineVerified) ||
+                !TryReadStrictString(metadata, "authority_confirmation", out var authorityConfirmation) ||
+                !TryReadStrictString(metadata, "replication_route", out var replicationRoute) ||
+                !TryReadStrictBoolean(metadata, "network_payload_schema_valid", out var networkPayloadSchemaValid) ||
+                !TryReadStrictBoolean(metadata, "exact_flying_input_submitted", out var exactFlyingInputSubmitted) ||
+                !TryReadStrictInt32(metadata, "outbound_flying_server_frame", out var outboundFlyingServerFrame) ||
+                !TryReadStrictInt32(
+                    metadata,
+                    "authoritative_flying_server_frame",
+                    out var authoritativeFlyingServerFrame) ||
+                !TryReadStrictBoolean(
+                    metadata,
+                    "authoritative_confirmation_fresh",
+                    out var authoritativeConfirmationFresh))
+            {
+                error = "The native True Flight response contained an invalid required status field.";
+                return false;
+            }
+            if (!string.Equals(
+                    replicationRoute,
+                    TrueFlightNativeStatus.ExpectedReplicationRoute,
+                    StringComparison.Ordinal))
+            {
+                error = "The native True Flight response reported an unsupported replication route.";
+                return false;
+            }
+            if ((enabled && restoring) || (restoreConfirmed && (enabled || restoring)))
+            {
+                error = "The native True Flight response contained an inconsistent restoration state.";
+                return false;
+            }
+            const int MaximumReasonablePhysicsFrame = 1_500_000_000;
+            if (outboundFlyingServerFrame < -1 ||
+                authoritativeFlyingServerFrame < -1 ||
+                outboundFlyingServerFrame > MaximumReasonablePhysicsFrame ||
+                authoritativeFlyingServerFrame > MaximumReasonablePhysicsFrame ||
+                (exactFlyingInputSubmitted &&
+                    (!enabled || !networkPayloadSchemaValid || !networkSessionDetected ||
+                     !networkTransportObserved || outboundFlyingServerFrame < 0)) ||
+                (!exactFlyingInputSubmitted && outboundFlyingServerFrame != -1) ||
+                (authoritativeFlyingServerFrame >= 0 &&
+                    (!enabled || !networkPayloadSchemaValid || !exactFlyingInputSubmitted ||
+                     !serverReplyObserved)) ||
+                (authoritativeConfirmationFresh &&
+                    (outboundFlyingServerFrame < 0 ||
+                     authoritativeFlyingServerFrame <= outboundFlyingServerFrame)))
+            {
+                error = "The native True Flight response contained inconsistent causal frame evidence.";
+                return false;
+            }
+            if ((enabled && !networkBackendReady) ||
+                (networkTransportObserved && (!enabled || !networkBackendReady || !networkSessionDetected)) ||
+                (serverReplyObserved && !networkTransportObserved) ||
+                (serverAccepted && !networkSessionDetected) ||
+                (onlineVerified && (!enabled || !networkBackendReady || !networkSessionDetected ||
+                                    !networkTransportObserved || !serverReplyObserved || !serverAccepted)) ||
+                (!enabled && (networkTransportObserved || serverReplyObserved || serverAccepted ||
+                              onlineVerified ||
+                              !string.Equals(
+                                  serverAcceptance,
+                                  TrueFlightNativeStatus.AcceptanceNotObserved,
+                                  StringComparison.Ordinal))))
+            {
+                error = "The native True Flight response contained inconsistent network evidence.";
+                return false;
+            }
+
+            var acceptanceValid = serverAcceptance switch
+            {
+                TrueFlightNativeStatus.AcceptanceNotObserved =>
+                    !serverReplyObserved && !serverAccepted && !onlineVerified &&
+                    string.Equals(
+                        authorityConfirmation,
+                        TrueFlightNativeStatus.AcceptanceNotObserved,
+                        StringComparison.Ordinal),
+                TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed =>
+                    enabled && networkBackendReady && networkSessionDetected && networkTransportObserved &&
+                    serverReplyObserved && !serverAccepted && !onlineVerified &&
+                    string.Equals(
+                        authorityConfirmation,
+                        TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+                        StringComparison.Ordinal),
+                TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed =>
+                    enabled && networkBackendReady && networkSessionDetected && serverAccepted &&
+                    !onlineVerified &&
+                    string.Equals(
+                        authorityConfirmation,
+                        TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed,
+                        StringComparison.Ordinal),
+                TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed =>
+                    enabled && networkBackendReady && networkPayloadSchemaValid &&
+                    networkSessionDetected && networkTransportObserved && exactFlyingInputSubmitted &&
+                    outboundFlyingServerFrame >= 0 && serverReplyObserved &&
+                    authoritativeFlyingServerFrame > outboundFlyingServerFrame &&
+                    authoritativeConfirmationFresh && serverAccepted && onlineVerified &&
+                    string.Equals(
+                        authorityConfirmation,
+                        TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed,
+                        StringComparison.Ordinal),
+                _ => false
+            };
+            var acceptanceClaimsServerAccepted =
+                string.Equals(
+                    serverAcceptance,
+                    TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed,
+                    StringComparison.Ordinal) ||
+                string.Equals(
+                    serverAcceptance,
+                    TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed,
+                    StringComparison.Ordinal);
+            if (!acceptanceValid ||
+                serverAccepted != acceptanceClaimsServerAccepted)
+            {
+                error = "The native True Flight response contained an unsupported server-acceptance state.";
+                return false;
+            }
+
+            status = new TrueFlightNativeStatus(
+                enabled,
+                restoring,
+                restoreConfirmed,
+                networkBackendReady,
+                networkSessionDetected,
+                networkTransportObserved,
+                serverReplyObserved,
+                serverAccepted,
+                serverAcceptance,
+                onlineVerified,
+                authorityConfirmation,
+                replicationRoute,
+                networkPayloadSchemaValid,
+                exactFlyingInputSubmitted,
+                outboundFlyingServerFrame,
+                authoritativeFlyingServerFrame,
+                authoritativeConfirmationFresh);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = "The native True Flight response was malformed: " + ex.Message;
+            return false;
+        }
+    }
+
+    public static bool TryReadEnabled(BridgeReply reply, out bool enabled, out string error)
+    {
+        var parsed = TryReadStatus(reply, out var status, out error);
+        enabled = parsed && status.Enabled;
+        return parsed;
+    }
+
+    public static bool TryReadShutdownRestored(BridgeReply reply, out bool restored, out string error)
+    {
+        if (!TryReadShutdownRestoration(reply, out restored, out error))
+            return false;
+        if (!reply.Success)
+        {
+            error = string.IsNullOrWhiteSpace(reply.Message)
+                ? "The native bridge shutdown failed."
+                : reply.Message;
+            return false;
+        }
+        if (!restored)
+        {
+            error = "Native shutdown did not confirm True Flight restoration.";
+            return false;
+        }
+        return true;
+    }
+
+    public static bool TryReadShutdownRestoration(
+        BridgeReply reply,
+        out bool restored,
+        out string error)
+    {
+        restored = false;
+        error = "";
+        if (!reply.Ok)
+        {
+            error = string.IsNullOrWhiteSpace(reply.Message)
+                ? "The native bridge shutdown transport failed."
+                : reply.Message;
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(reply.Raw);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                root.EnumerateObject().Count(property => property.NameEquals("metadata")) != 1 ||
+                !root.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object ||
+                metadata.EnumerateObject().Count(property => property.NameEquals("true_flight_restored")) != 1 ||
+                !TryReadStrictBoolean(metadata, "true_flight_restored", out restored))
+            {
+                error = "The native shutdown response did not contain a strict metadata.true_flight_restored boolean.";
+                return false;
+            }
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = "The native shutdown response was malformed: " + ex.Message;
+            return false;
+        }
+    }
+
+    private static bool TryReadStrictBoolean(JsonElement metadata, string name, out bool value)
+    {
+        value = false;
+        if (!metadata.TryGetProperty(name, out var field) ||
+            field.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return false;
+        }
+        value = field.GetBoolean();
+        return true;
+    }
+
+    private static bool TryReadStrictString(JsonElement metadata, string name, out string value)
+    {
+        value = "";
+        if (!metadata.TryGetProperty(name, out var field) || field.ValueKind != JsonValueKind.String)
+            return false;
+        value = field.GetString()?.Trim() ?? "";
+        return value.Length > 0;
+    }
+
+    private static bool TryReadStrictInt32(JsonElement metadata, string name, out int value)
+    {
+        value = 0;
+        return metadata.TryGetProperty(name, out var field) &&
+               field.ValueKind == JsonValueKind.Number &&
+               field.TryGetInt32(out value);
+    }
+}
 
 /// <summary>
 /// A one-command TCP client. Every connection is authenticated with the direct bridge's
@@ -76,8 +476,34 @@ public sealed class BridgeClient
     public Task<BridgeReply> CancelPaintAsync(CancellationToken cancellationToken = default) =>
         RequestAsync("{\"type\":\"cancel_paint\"}", cancellationToken, TimeSpan.FromSeconds(5));
 
-    public Task<BridgeReply> ShutdownAsync(CancellationToken cancellationToken = default) =>
-        RequestAsync("{\"type\":\"shutdown\"}", cancellationToken, TimeSpan.FromSeconds(10));
+    public Task<BridgeReply> ShutdownAsync(
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeoutOverride = null) =>
+        RequestAsync("{\"type\":\"shutdown\"}", cancellationToken, timeoutOverride ?? TimeSpan.FromSeconds(15));
+
+    public Task<BridgeReply> SetTrueFlightAsync(
+        bool enabled,
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeoutOverride = null) =>
+        RequestAsync(
+            JsonSerializer.Serialize(new { type = "true_flight_set", enabled }),
+            cancellationToken,
+            timeoutOverride ?? TimeSpan.FromSeconds(3));
+
+    public Task<BridgeReply> GetTrueFlightStatusAsync(
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeoutOverride = null) =>
+        RequestAsync(
+            "{\"type\":\"true_flight_status\"}",
+            cancellationToken,
+            timeoutOverride ?? TimeSpan.FromSeconds(1));
+
+    public Task<BridgeReply> SendTrueFlightHeartbeatAsync(
+        CancellationToken cancellationToken = default) =>
+        RequestAsync(
+            "{\"type\":\"true_flight_heartbeat\"}",
+            cancellationToken,
+            TimeSpan.FromMilliseconds(700));
 
     private static async Task WriteLineAsync(NetworkStream stream, string line, CancellationToken cancellationToken)
     {

@@ -141,6 +141,51 @@ These require MECCHA CHAMELEON.
 
 ## Multiplayer Checks
 
+### True Flight
+
+- Run the local True Flight gate from an authenticated Steam launch. Enabling
+  must report the exact `mover_suggested_movement_mode_input` route, valid live
+  schemas, `network_backend_ready:true`, a locally observed `Flying` mode,
+  increasing patched-input counters, and measurable up, horizontal, and down
+  movement from the documented keys. A networked joining client must also show
+  `network_session_detected:true`, `network_payload_schema_valid:true`, and
+  `network_transport_observed:true`; retain whether `server_reply_observed:true`
+  follows it.
+- Treat `server_reply_observed:true` only as receipt of server state. It is not
+  by itself an ACK that the state contained `Flying`. Remote-client admission
+  must remain waiting and then roll back unless the newest outbound typed input
+  entry carries `Flying` and the newest server-authored typed state carries
+  `Flying` at a strictly later server frame. The accepted result must report
+  `exact_flying_input_submitted:true`, non-negative causal frame numbers,
+  `server_accepted:true`, `online_verified:true`, and
+  `server_acceptance:"remote_server_mode_confirmed"`. Exercise stale history,
+  malformed layout, same/older authoritative frame, expired freshness, and
+  mode-mismatch cases; each
+  must remain `remote_reply_observed_unconfirmed` and must never enable the UI.
+- Disable True Flight and require multiple restored input frames over at least
+  one network resend window. The pawn must leave `Flying` when its snapshotted
+  pre-flight mode was not already `Flying`. Repeat restoration after heartbeat
+  expiry, bridge loss, controller shutdown, and pawn replacement; a late or
+  unconfirmed restoration is a failed run.
+- Use two separately authenticated peers in the same online session. Correlate
+  the source pawn's `correlation_id` with the other peer's non-local
+  `observed_pawns` entry. Require a stable PlayerState-backed ID and
+  `observed_player_array_schema_valid:true` on the retained samples; the bounded
+  global-object fallback is diagnostic only and cannot prove an online peer.
+  Retain timestamped raw status samples proving that the observer sees the
+  source enter flight and follow its movement, with stable authority/local-role
+  topology and one-to-one monotonic time-aligned position pairs.
+- Repeat the correlated two-peer run with the source as host and as joining
+  client. A local prediction trace, two unrelated local-pawn traces, or an
+  unauthenticated second executable is not online-replication evidence.
+- Treat `online_verified:true` as remote-server mode acceptance, not as proof
+  that another client displayed the movement. Do not publish a peer-visible
+  online-replication claim unless both two-peer directions pass on the supported
+  game build and the retained artifacts name the tested topology, accounts,
+  build identity, route, and causal server frames.
+
+### Auto Paint
+
 Collect these separately for painter-as-host and painter-as-joining-client:
 
 - whether other players see the paint

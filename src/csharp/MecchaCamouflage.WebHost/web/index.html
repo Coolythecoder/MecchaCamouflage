@@ -13,6 +13,7 @@
       <nav class="module-nav segmented" role="tablist" aria-label="Mods" data-i18n-aria-label="mods">
         <button id="module-tab-auto-paint" class="active" type="button" role="tab" aria-selected="true" aria-controls="module-auto-paint" data-module-target="auto-paint" data-i18n="mod.auto.paint">Auto Paint</button>
         <button id="module-tab-paint-studio" type="button" role="tab" aria-selected="false" aria-controls="module-paint-studio" data-module-target="paint-studio" data-i18n="mod.paint.studio">Paint Studio</button>
+        <button id="module-tab-true-flight" type="button" role="tab" aria-selected="false" aria-controls="module-true-flight" data-module-target="true-flight" data-i18n="mod.true.flight">True Flight</button>
         <button id="module-tab-app" type="button" role="tab" aria-selected="false" aria-controls="module-app" data-module-target="app" data-i18n="mod.app">App</button>
       </nav>
 
@@ -227,6 +228,47 @@
         <div class="action-bar mod-action-bar">
           <button id="paint-studio-restore" type="button" disabled data-i18n="button.restore">Restore</button>
           <button id="paint-studio-preview" class="primary" type="button" disabled data-i18n="button.preview">Preview</button>
+        </div>
+      </section>
+
+      <section id="module-true-flight" class="panel panel-fill corner-accent module-panel" role="tabpanel" aria-labelledby="module-tab-true-flight" data-module-panel="true-flight" hidden>
+        <div class="panel-title">
+          <span data-i18n="mod.true.flight">True Flight</span>
+          <b id="true-flight-state" class="status-token">-</b>
+        </div>
+
+        <div class="module-intro">
+          <p data-i18n="mod.true.flight.description">Camera-relative local flight using the game's Mover network-input route. Online verification is reported separately.</p>
+          <p id="true-flight-message" class="module-runtime-message" hidden></p>
+        </div>
+
+        <div class="panel-scroll">
+          <div class="panel-content flight-stack">
+            <div class="group">
+              <div class="group-title" data-i18n="flight.options">Options</div>
+              <div class="setting-grid">
+                <div class="hotkey-row flight-hotkey-row">
+                  <span data-i18n="flight.toggle.hotkey">Toggle hotkey</span>
+                  <input id="flight-toggle-hotkey" class="setting-control mono-input" disabled type="text" readonly>
+                  <button class="record-hotkey" type="button" disabled data-hotkey-key="flight.toggleHotkey" data-hotkey-input="flight-toggle-hotkey" data-i18n="button.record">Record</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="group">
+              <div class="group-title" data-i18n="flight.controls">Controls</div>
+              <div class="flight-controls" aria-label="True Flight controls" data-i18n-aria-label="flight.controls">
+                <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><b data-i18n="flight.controls.move">Move</b></span>
+                <span><kbd>Space</kbd><b data-i18n="flight.controls.up">Up</b></span>
+                <span><kbd>Ctrl</kbd><b data-i18n="flight.controls.down">Down</b></span>
+              </div>
+              <p class="flight-replication-note" data-i18n="flight.network.route">Local activation is not online proof. Online verification requires a correlated authenticated peer session.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="action-bar mod-action-bar">
+          <button id="true-flight-toggle" class="primary" type="button" disabled data-i18n="button.flight.enable">Enable Flight</button>
         </div>
       </section>
 

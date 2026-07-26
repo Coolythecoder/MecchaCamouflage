@@ -15,6 +15,18 @@ var tests = new List<(string Name, Action Run)>
     ("current detail resolution preserves chosen value", CurrentDetailResolutionPreservesChosenValue),
     ("legacy auto material migrates on", LegacyAutoMaterialMigratesOn),
     ("current auto material preserves chosen value", CurrentAutoMaterialPreservesChosenValue),
+    ("true flight settings default and migrate", TrueFlightSettingsDefaultAndMigrate),
+    ("true flight migration avoids a legacy F5 conflict", TrueFlightMigrationAvoidsLegacyF5Conflict),
+    ("true flight hotkey round trips", TrueFlightHotkeyRoundTrips),
+    ("true flight native metadata is authoritative", TrueFlightNativeMetadataIsAuthoritative),
+    ("true flight close rejects an already queued enable", TrueFlightCloseRejectsAlreadyQueuedEnable),
+    ("true flight shutdown drains bridge warmup", TrueFlightShutdownDrainsBridgeWarmup),
+    ("true flight dispose drains bridge warmup", TrueFlightDisposeDrainsBridgeWarmup),
+    ("close cleanup attempts shutdown after warmup drain timeout", CloseCleanupAttemptsShutdownAfterWarmupDrainTimeout),
+    ("true flight cleanup budget covers restore and native teardown", TrueFlightCleanupBudgetCoversRestoreAndNativeTeardown),
+    ("true flight heartbeat cancellation is lock serialized", TrueFlightHeartbeatCancellationIsLockSerialized),
+    ("true flight disable waits for confirmed restoration", TrueFlightDisableWaitsForConfirmedRestoration),
+    ("true flight rejected online admission rolls back", TrueFlightRejectedOnlineAdmissionRollsBack),
     ("legacy default brush migrates to two-pass defaults", LegacyDefaultBrushMigratesToTwoPassDefaults),
     ("legacy nine texel brush default migrates", LegacyNineTexelBrushDefaultMigrates),
     ("legacy brush migration handles missing layout version", LegacyBrushMigrationHandlesMissingLayoutVersion),
@@ -92,6 +104,7 @@ var tests = new List<(string Name, Action Run)>
     ("web ui renders pass progress and total eta", WebUiRendersPassProgressAndTotalEta),
     ("global hotkeys suppress key repeat", GlobalHotkeysSuppressKeyRepeat),
     ("global hotkeys wait for bridge attach and report OS failure", GlobalHotkeysWaitForBridgeAttachAndReportOsFailure),
+    ("true flight production lifecycle is wired fail closed", TrueFlightProductionLifecycleIsWiredFailClosed),
     ("native progress exposes replay pass state", NativeProgressExposesReplayPassState),
     ("hotkey validation rejects duplicates", HotkeyValidationRejectsDuplicates),
     ("host session reset restores setting default", HostSessionResetRestoresDefault),
@@ -120,9 +133,18 @@ var tests = new List<(string Name, Action Run)>
     ("injector result requires matching bridge identity", InjectorResultRequiresMatchingBridgeIdentity),
     ("bridge hello serializes and validates identity", BridgeHelloSerializesAndValidatesIdentity),
     ("bridge client sends hello before the command", BridgeClientSendsHelloBeforeCommand),
+    ("true flight bridge commands are authenticated and canonical", TrueFlightBridgeCommandsAreAuthenticatedAndCanonical),
+    ("stale true flight reply cannot enable a replacement bridge", StaleTrueFlightReplyCannotEnableReplacementBridge),
+    ("true flight requests wait for bridge replacement cleanup", TrueFlightRequestsWaitForBridgeReplacementCleanup),
+    ("bridge replacement authenticates old instance teardown", BridgeReplacementAuthenticatesOldInstanceTeardown),
+    ("bridge replacement reaps only expired exact target identities", BridgeReplacementReapsOnlyExpiredExactTargetIdentities),
+    ("bridge replacement failure preserves confirmed restoration", BridgeReplacementFailurePreservesConfirmedRestoration),
     ("bridge shutdown client outlives native quiescence budget", BridgeShutdownClientOutlivesNativeQuiescenceBudget),
     ("native stop paths latch in-flight paint admission", NativeStopPathsLatchInFlightPaintAdmission),
     ("bridge shutdown permits a fresh instance", BridgeShutdownPermitsFreshInstance),
+    ("bridge shutdown requires flight restoration confirmation", BridgeShutdownRequiresFlightRestorationConfirmation),
+    ("bridge shutdown failure preserves flight restoration confirmation", BridgeShutdownFailurePreservesFlightRestorationConfirmation),
+    ("bridge shutdown serializes with bridge mutation", BridgeShutdownSerializesWithBridgeMutation),
     ("stale bridge shutdown preserves a replacement instance", StaleBridgeShutdownPreservesReplacementInstance),
     ("stale bridge request preserves replacement connection state", StaleBridgeRequestPreservesReplacementConnectionState),
     ("runtime exposes exact PID bridge startup", RuntimeExposesExactPidBridgeStartup),
@@ -223,6 +245,688 @@ static void CurrentDetailResolutionPreservesChosenValue()
 
     Assert(loaded.Paint.DetailResolutionPercent == 175,
         "a current-layout config should preserve the user's chosen detail resolution");
+}
+
+static void TrueFlightSettingsDefaultAndMigrate()
+{
+    var defaults = new AppSettings().Flight;
+    Assert(defaults.ToggleHotkey == "F5", "flight should default to the F5 toggle hotkey");
+
+    using var temp = new TempHome();
+    var paths = new AppPaths("true-flight-layout-migration-test");
+    Directory.CreateDirectory(paths.ConfigDirectory);
+    File.WriteAllText(paths.ConfigPath, """
+    {
+      "layout_version": 40
+    }
+    """);
+
+    var migrated = new SettingsStore(paths).Load();
+    Assert(migrated.LayoutVersion == AppSettings.CurrentLayoutVersion,
+        "loading a pre-flight config should advance its layout");
+    Assert(migrated.Flight.ToggleHotkey == "F5",
+        "pre-flight configs should inherit every safe flight default");
+
+    using var saved = JsonDocument.Parse(File.ReadAllText(paths.ConfigPath));
+    Assert(saved.RootElement.GetProperty("layout_version").GetInt32() == AppSettings.CurrentLayoutVersion &&
+           saved.RootElement.GetProperty("flight_toggle_hotkey").GetString() == "F5",
+        "migration should persist the new flight settings in the stable config");
+}
+
+static void TrueFlightMigrationAvoidsLegacyF5Conflict()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("true-flight-hotkey-conflict-migration-test");
+    Directory.CreateDirectory(paths.ConfigDirectory);
+    File.WriteAllText(paths.ConfigPath, """
+    {
+      "layout_version": 40,
+      "start_hotkey": "F5",
+      "preview_hotkey": "F2",
+      "unpreview_hotkey": "F3",
+      "stop_hotkey": "F4"
+    }
+    """);
+
+    var migrated = new SettingsStore(paths).Load();
+    Assert(migrated.StartHotkey == "F5", "migration must preserve the user's existing F5 binding");
+    Assert(migrated.Flight.ToggleHotkey == "F6",
+        "a newly introduced flight hotkey should use the first free function key after F5");
+    Assert(HotkeySet.From(migrated).TryValidate(out _),
+        "a migrated legacy hotkey set must remain globally registrable");
+}
+
+static void TrueFlightHotkeyRoundTrips()
+{
+    var settings = new AppSettings();
+    settings.Flight.ToggleHotkey = " ";
+    var clamped = SettingsStore.Clamp(settings);
+    Assert(clamped.Flight.ToggleHotkey == "F5", "a blank flight hotkey should reset to F5");
+
+    using var temp = new TempHome();
+    var paths = new AppPaths("true-flight-round-trip-test");
+    var store = new SettingsStore(paths);
+    settings.Flight.ToggleHotkey = "F8";
+    store.Save(settings);
+
+    var loaded = store.Load();
+    Assert(loaded.Flight.ToggleHotkey == "F8",
+        "flight settings should survive a stable config round trip");
+}
+
+static void TrueFlightNativeMetadataIsAuthoritative()
+{
+    using var temp = new TempHome();
+    using var session = new HostSession("true-flight-runtime-state-test");
+    var initial = session.GetSnapshotAsync().GetAwaiter().GetResult();
+    Assert(!initial.Mods.TrueFlight.Enabled, "flight runtime state should start disabled");
+    Assert(initial.Mods.TrueFlight.ReplicationRoute == "unknown" &&
+           TrueFlightNativeStatus.Unknown.ReplicationRoute == "unknown" &&
+           new TrueFlightModSnapshot(true, false, "inactive") is
+           {
+               ReplicationRoute: "unknown",
+               NetworkPayloadSchemaValid: false,
+               ExactFlyingInputSubmitted: false,
+               OutboundFlyingServerFrame: -1,
+               AuthoritativeFlyingServerFrame: -1,
+               AuthoritativeConfirmationFresh: false
+           },
+        "unknown and compatibility status must not imply a native replication route");
+
+    var enabledReply = new BridgeReply(
+        true,
+        true,
+        "true_flight_set",
+        "True Flight is enabled.",
+        TrueFlightStatusJson(enabled: true));
+    Assert(TrueFlightProtocol.TryReadStatus(enabledReply, out var enabledStatus, out _) &&
+           enabledStatus.Enabled && !enabledStatus.Restoring &&
+           !enabledStatus.RestoreConfirmed && enabledStatus.NetworkBackendReady &&
+           enabledStatus.NetworkPayloadSchemaValid &&
+           !enabledStatus.NetworkSessionDetected &&
+           !enabledStatus.NetworkTransportObserved && !enabledStatus.ServerReplyObserved &&
+           !enabledStatus.ExactFlyingInputSubmitted &&
+           enabledStatus.OutboundFlyingServerFrame == -1 &&
+           enabledStatus.AuthoritativeFlyingServerFrame == -1 &&
+           !enabledStatus.AuthoritativeConfirmationFresh &&
+           !enabledStatus.ServerAccepted &&
+           enabledStatus.ServerAcceptance == TrueFlightNativeStatus.AcceptanceNotObserved &&
+           !enabledStatus.OnlineVerified &&
+           enabledStatus.AuthorityConfirmation == "not_observed" &&
+           enabledStatus.ReplicationRoute == TrueFlightNativeStatus.ExpectedReplicationRoute,
+        "a successful response should expose strict local, restoration, network, acceptance, and route state");
+    Assert(TrueFlightProtocol.TryReadEnabled(enabledReply, out var enabled, out _) && enabled,
+        "the compatibility enabled projection should use the strict status model");
+
+    var disabledReply = enabledReply with
+    {
+        Message = "True Flight is inactive.",
+        Raw = TrueFlightStatusJson(enabled: false, restoreConfirmed: true)
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(disabledReply, out var disabledStatus, out _) &&
+           disabledStatus.IsRestored &&
+           TrueFlightProtocol.TryReadEnabled(disabledReply, out enabled, out _) && !enabled,
+        "disabled is only restored when restore_confirmed is strict true");
+
+    var restoringReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(enabled: false, restoring: true, restoreConfirmed: false)
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(restoringReply, out var restoringStatus, out _) &&
+           restoringStatus.Restoring && !restoringStatus.IsRestored,
+        "restoring must remain distinct from confirmed restoration");
+    var remoteReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            networkTransportObserved: true,
+            serverReplyObserved: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed)
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(remoteReply, out var remoteStatus, out _) &&
+           remoteStatus.NetworkTransportObserved && remoteStatus.ServerReplyObserved &&
+           !remoteStatus.ServerAccepted &&
+           remoteStatus.ServerAcceptance == TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+        "a server state reply must remain explicit unconfirmed evidence rather than an acceptance ACK");
+
+    var transportOnlyReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            networkTransportObserved: true)
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(transportOnlyReply, out var transportOnlyStatus, out _) &&
+           transportOnlyStatus.NetworkTransportObserved && !transportOnlyStatus.ServerReplyObserved &&
+           transportOnlyStatus.ServerAcceptance == TrueFlightNativeStatus.AcceptanceNotObserved,
+        "outgoing Network Physics dispatch should be accepted as transport evidence without implying a reply");
+
+    var localAuthorityReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            serverAccepted: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed,
+            authorityConfirmation: "local_authority_mode_confirmed")
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(localAuthorityReply, out var localAuthorityStatus, out _) &&
+           localAuthorityStatus.LocalAuthorityAcceptanceConfirmed &&
+           localAuthorityStatus.AuthoritativeAcceptanceConfirmed &&
+           !localAuthorityStatus.RemoteOnlineAcceptanceConfirmed &&
+           !localAuthorityStatus.OnlineVerified,
+        "local authority may confirm server acceptance without claiming remote online verification");
+
+    var remoteAcceptedReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            networkTransportObserved: true,
+            serverReplyObserved: true,
+            serverAccepted: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed,
+            onlineVerified: true,
+            exactFlyingInputSubmitted: true,
+            outboundFlyingServerFrame: 411,
+            authoritativeFlyingServerFrame: 412,
+            authoritativeConfirmationFresh: true)
+    };
+    Assert(TrueFlightProtocol.TryReadStatus(remoteAcceptedReply, out var remoteAcceptedStatus, out _) &&
+           remoteAcceptedStatus.RemoteOnlineAcceptanceConfirmed &&
+           remoteAcceptedStatus.AuthoritativeAcceptanceConfirmed &&
+           !remoteAcceptedStatus.LocalAuthorityAcceptanceConfirmed &&
+           remoteAcceptedStatus.ServerAcceptance ==
+               TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed &&
+           remoteAcceptedStatus.AuthorityConfirmation ==
+               TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed &&
+           remoteAcceptedStatus.NetworkPayloadSchemaValid &&
+           remoteAcceptedStatus.ExactFlyingInputSubmitted &&
+           remoteAcceptedStatus.OutboundFlyingServerFrame == 411 &&
+           remoteAcceptedStatus.AuthoritativeFlyingServerFrame == 412 &&
+           remoteAcceptedStatus.AuthoritativeConfirmationFresh &&
+           remoteAcceptedStatus.OnlineVerified,
+        "only correlated server-authored Flying state may confirm remote online acceptance");
+    var responseMessageMethod = typeof(HostSession).GetMethod(
+        "TrueFlightResponseMessage",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("True Flight response-message method missing");
+    var remoteAcceptedMessage = responseMessageMethod.Invoke(null, [null, remoteAcceptedStatus]) as string;
+    Assert(remoteAcceptedMessage?.Contains("active and online verified", StringComparison.Ordinal) == true &&
+           remoteAcceptedMessage.Contains("server-authored", StringComparison.Ordinal) &&
+           remoteAcceptedMessage.Contains("server frame 412", StringComparison.Ordinal) &&
+           remoteAcceptedMessage.Contains("outbound frame 411", StringComparison.Ordinal),
+        "remote mode confirmation should be reported as verified online acceptance");
+
+    foreach (var raw in new[]
+    {
+        "{\"success\":true}",
+        "{\"success\":true,\"metadata\":{}}",
+        TrueFlightStatusJson(enabled: true).Replace("\"enabled\":true", "\"enabled\":1", StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace("\"restoring\":false", "\"restoring\":\"false\"", StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"replication_route\":\"mover_suggested_movement_mode_input\"",
+            "\"replication_route\":\"unsupported\"",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"enabled\":true",
+            "\"enabled\":true,\"enabled\":false",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"restore_confirmed\":false,",
+            "",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"server_acceptance\":\"not_observed\",",
+            "",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"network_payload_schema_valid\":true,",
+            "",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"exact_flying_input_submitted\":false",
+            "\"exact_flying_input_submitted\":\"false\"",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"outbound_flying_server_frame\":-1",
+            "\"outbound_flying_server_frame\":\"-1\"",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"authoritative_flying_server_frame\":-1",
+            "\"authoritative_flying_server_frame\":1.5",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"authoritative_confirmation_fresh\":false",
+            "\"authoritative_confirmation_fresh\":\"false\"",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true).Replace(
+            "\"server_accepted\":false",
+            "\"server_accepted\":\"false\"",
+            StringComparison.Ordinal),
+        TrueFlightStatusJson(enabled: true, networkBackendReady: false),
+        TrueFlightStatusJson(enabled: true, serverReplyObserved: true),
+        TrueFlightStatusJson(
+            enabled: true,
+            networkTransportObserved: true,
+            serverReplyObserved: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceNotObserved),
+        TrueFlightStatusJson(
+            enabled: true,
+            serverAccepted: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed),
+        TrueFlightStatusJson(
+            enabled: true,
+            serverAccepted: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed),
+        TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            networkTransportObserved: true,
+            serverReplyObserved: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+            authorityConfirmation: TrueFlightNativeStatus.AcceptanceNotObserved),
+        TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            serverAccepted: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed,
+            authorityConfirmation: TrueFlightNativeStatus.AcceptanceNotObserved),
+        RemoteConfirmedTrueFlightStatusJson(onlineVerified: false),
+        RemoteConfirmedTrueFlightStatusJson(enabled: false),
+        RemoteConfirmedTrueFlightStatusJson(networkBackendReady: false),
+        RemoteConfirmedTrueFlightStatusJson(networkPayloadSchemaValid: false),
+        RemoteConfirmedTrueFlightStatusJson(networkSessionDetected: false),
+        RemoteConfirmedTrueFlightStatusJson(networkTransportObserved: false),
+        RemoteConfirmedTrueFlightStatusJson(exactFlyingInputSubmitted: false),
+        RemoteConfirmedTrueFlightStatusJson(
+            exactFlyingInputSubmitted: false,
+            outboundFlyingServerFrame: -1,
+            authoritativeFlyingServerFrame: -1),
+        RemoteConfirmedTrueFlightStatusJson(outboundFlyingServerFrame: -1),
+        RemoteConfirmedTrueFlightStatusJson(serverReplyObserved: false),
+        RemoteConfirmedTrueFlightStatusJson(authoritativeFlyingServerFrame: -1),
+        RemoteConfirmedTrueFlightStatusJson(authoritativeFlyingServerFrame: 499),
+        RemoteConfirmedTrueFlightStatusJson(authoritativeFlyingServerFrame: 500),
+        RemoteConfirmedTrueFlightStatusJson(authoritativeConfirmationFresh: false),
+        RemoteConfirmedTrueFlightStatusJson(serverAccepted: false),
+        RemoteConfirmedTrueFlightStatusJson(
+            authorityConfirmation: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed),
+        RemoteConfirmedTrueFlightStatusJson(
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed,
+            authorityConfirmation: TrueFlightNativeStatus.AcceptanceLocalAuthorityConfirmed),
+        RemoteConfirmedTrueFlightStatusJson(outboundFlyingServerFrame: -2),
+        RemoteConfirmedTrueFlightStatusJson(authoritativeFlyingServerFrame: 1_500_000_001),
+        TrueFlightStatusJson(enabled: true, serverAcceptance: "REMOTE_REPLY_OBSERVED_UNCONFIRMED"),
+        TrueFlightStatusJson(enabled: true, onlineVerified: true)
+    })
+    {
+        Assert(!TrueFlightProtocol.TryReadStatus(enabledReply with { Raw = raw }, out _, out _),
+            "missing, malformed, ambiguous, or unsupported native status metadata must fail closed");
+    }
+    Assert(!TrueFlightProtocol.TryReadStatus(enabledReply with { Success = false }, out _, out _),
+        "top-level native failure must never enable flight");
+}
+
+static string TrueFlightStatusJson(
+    bool enabled,
+    bool restoring = false,
+    bool restoreConfirmed = false,
+    bool? networkBackendReady = null,
+    bool networkSessionDetected = false,
+    bool networkTransportObserved = false,
+    bool serverReplyObserved = false,
+    bool serverAccepted = false,
+    string serverAcceptance = TrueFlightNativeStatus.AcceptanceNotObserved,
+    bool onlineVerified = false,
+    string? authorityConfirmation = null,
+    string replicationRoute = TrueFlightNativeStatus.ExpectedReplicationRoute,
+    bool? networkPayloadSchemaValid = null,
+    bool exactFlyingInputSubmitted = false,
+    int outboundFlyingServerFrame = -1,
+    int authoritativeFlyingServerFrame = -1,
+    bool authoritativeConfirmationFresh = false,
+    int processId = 4242) => JsonSerializer.Serialize(new
+{
+    success = true,
+    stage = "true_flight_status",
+    message = "ok",
+    metadata = new
+    {
+        pid = processId,
+        enabled,
+        restoring,
+        restore_confirmed = restoreConfirmed,
+        network_backend_ready = networkBackendReady ?? enabled,
+        network_session_detected = networkSessionDetected,
+        network_transport_observed = networkTransportObserved,
+        server_reply_observed = serverReplyObserved,
+        server_accepted = serverAccepted,
+        server_acceptance = serverAcceptance,
+        online_verified = onlineVerified,
+        authority_confirmation = authorityConfirmation ?? serverAcceptance,
+        replication_route = replicationRoute,
+        network_payload_schema_valid = networkPayloadSchemaValid ?? enabled,
+        exact_flying_input_submitted = exactFlyingInputSubmitted,
+        outbound_flying_server_frame = outboundFlyingServerFrame,
+        authoritative_flying_server_frame = authoritativeFlyingServerFrame,
+        authoritative_confirmation_fresh = authoritativeConfirmationFresh
+    }
+});
+
+static string RemoteConfirmedTrueFlightStatusJson(
+    bool enabled = true,
+    bool networkBackendReady = true,
+    bool networkPayloadSchemaValid = true,
+    bool networkSessionDetected = true,
+    bool networkTransportObserved = true,
+    bool exactFlyingInputSubmitted = true,
+    int outboundFlyingServerFrame = 500,
+    bool serverReplyObserved = true,
+    int authoritativeFlyingServerFrame = 501,
+    bool authoritativeConfirmationFresh = true,
+    bool serverAccepted = true,
+    string serverAcceptance = TrueFlightNativeStatus.AcceptanceRemoteServerModeConfirmed,
+    bool onlineVerified = true,
+    string? authorityConfirmation = null) => TrueFlightStatusJson(
+        enabled: enabled,
+        networkBackendReady: networkBackendReady,
+        networkSessionDetected: networkSessionDetected,
+        networkTransportObserved: networkTransportObserved,
+        serverReplyObserved: serverReplyObserved,
+        serverAccepted: serverAccepted,
+        serverAcceptance: serverAcceptance,
+        onlineVerified: onlineVerified,
+        authorityConfirmation: authorityConfirmation,
+        networkPayloadSchemaValid: networkPayloadSchemaValid,
+        exactFlyingInputSubmitted: exactFlyingInputSubmitted,
+        outboundFlyingServerFrame: outboundFlyingServerFrame,
+        authoritativeFlyingServerFrame: authoritativeFlyingServerFrame,
+        authoritativeConfirmationFresh: authoritativeConfirmationFresh);
+
+static void TrueFlightCloseRejectsAlreadyQueuedEnable() =>
+    TrueFlightCloseRejectsAlreadyQueuedEnableAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightCloseRejectsAlreadyQueuedEnableAsync()
+{
+    using var temp = new TempHome();
+    using var session = new HostSession("true-flight-close-admission-test");
+    var gate = (SemaphoreSlim)(typeof(HostSession).GetField(
+        "trueFlightCommandGate",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?.GetValue(session) ?? throw new InvalidOperationException("trueFlightCommandGate missing"));
+    await gate.WaitAsync();
+    var queuedEnable = session.SetTrueFlightAsync(true);
+    Assert(!queuedEnable.IsCompleted, "enable should be queued behind the active command gate");
+    session.BeginCloseAdmission();
+    gate.Release();
+
+    var result = await queuedEnable.WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(!result.Success && result.Message.Contains("closing", StringComparison.OrdinalIgnoreCase),
+        "an enable already queued before close must recheck close admission after acquiring the gate");
+    Assert(!session.TrueFlightEnabled && !session.Runtime.HasActiveBridgeInstance,
+        "a rejected late enable must not attach or publish native flight state");
+}
+
+static void TrueFlightShutdownDrainsBridgeWarmup() =>
+    TrueFlightShutdownDrainsBridgeWarmupAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightShutdownDrainsBridgeWarmupAsync()
+{
+    using var temp = new TempHome();
+    using var session = new HostSession("true-flight-warmup-drain-test");
+    var gate = (SemaphoreSlim)(typeof(HostSession).GetField(
+        "bridgeWarmupGate",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?.GetValue(session) ?? throw new InvalidOperationException("bridgeWarmupGate missing"));
+    await gate.WaitAsync();
+    var shutdown = session.ShutdownBridgeAsync();
+    Assert(!shutdown.IsCompleted, "shutdown should wait for an admitted warmup operation to drain");
+    gate.Release();
+    await shutdown.WaitAsync(TimeSpan.FromSeconds(2));
+}
+
+static void TrueFlightDisposeDrainsBridgeWarmup() =>
+    TrueFlightDisposeDrainsBridgeWarmupAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightDisposeDrainsBridgeWarmupAsync()
+{
+    using var temp = new TempHome();
+    var session = new HostSession("true-flight-dispose-warmup-drain-test");
+    var gate = (SemaphoreSlim)(typeof(HostSession).GetField(
+        "bridgeWarmupGate",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?.GetValue(session) ?? throw new InvalidOperationException("bridgeWarmupGate missing"));
+    await gate.WaitAsync();
+    var dispose = Task.Run(session.Dispose);
+    await Task.Delay(50);
+    Assert(!dispose.IsCompleted, "dispose should wait for an admitted warmup operation to drain");
+    gate.Release();
+    await dispose.WaitAsync(TimeSpan.FromSeconds(2));
+}
+
+static void CloseCleanupAttemptsShutdownAfterWarmupDrainTimeout() =>
+    CloseCleanupAttemptsShutdownAfterWarmupDrainTimeoutAsync().GetAwaiter().GetResult();
+
+static async Task CloseCleanupAttemptsShutdownAfterWarmupDrainTimeoutAsync()
+{
+    var shutdownCalls = 0;
+    var cleanup = await CloseCleanupCoordinator.RunAsync(
+        cancellationToken => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken),
+        cancellationToken =>
+        {
+            ++shutdownCalls;
+            Assert(!cancellationToken.IsCancellationRequested,
+                "shutdown must receive a fresh cancellation budget after drain timeout");
+            return Task.FromResult(new HostCommandResult(false, "restoration not confirmed"));
+        },
+        TimeSpan.FromMilliseconds(25),
+        TimeSpan.FromSeconds(1));
+
+    Assert(shutdownCalls == 1 && cleanup.ShutdownAttempted,
+        "warmup drain timeout must not skip the shutdown phase");
+    Assert(!cleanup.RestorationConfirmed &&
+           cleanup.DrainFailure.Contains("timed out", StringComparison.OrdinalIgnoreCase) &&
+           cleanup.ShutdownMessage.Contains("not confirmed", StringComparison.OrdinalIgnoreCase),
+        "close cleanup must preserve both drain failure and unconfirmed restoration truth");
+}
+
+static void TrueFlightCleanupBudgetCoversRestoreAndNativeTeardown()
+{
+    Assert(HostSession.ShutdownCleanupTimeout >= TimeSpan.FromSeconds(25),
+        "the outer cleanup budget must cover managed restoration plus the native 15-second shutdown request");
+
+    var root = FindRepositoryRoot();
+    var mainForm = File.ReadAllText(Path.Combine(
+        root,
+        "src",
+        "csharp",
+        "MecchaCamouflage.WebHost",
+        "MainForm.cs"));
+    Assert(mainForm.Contains(
+            "CloseShutdownTimeout = HostSession.ShutdownCleanupTimeout",
+            StringComparison.Ordinal),
+        "window close and HostSession.Dispose must share the same complete cleanup budget");
+}
+
+static void TrueFlightHeartbeatCancellationIsLockSerialized()
+{
+    var root = FindRepositoryRoot();
+    var source = File.ReadAllText(Path.Combine(
+        root,
+        "src",
+        "csharp",
+        "MecchaCamouflage.Controller",
+        "HostSession.cs")).Replace("\r\n", "\n", StringComparison.Ordinal);
+    var start = source.IndexOf("private void StartTrueFlightHeartbeat()", StringComparison.Ordinal);
+    var stop = source.IndexOf("private void StopTrueFlightHeartbeat()", start, StringComparison.Ordinal);
+    var worker = source.IndexOf("private async Task RunTrueFlightHeartbeatAsync", stop, StringComparison.Ordinal);
+    Assert(start >= 0 && stop > start && worker > stop,
+        "heartbeat lifecycle methods must remain present");
+
+    var startBody = source[start..stop];
+    var stopBody = source[stop..worker];
+    var replacementCancel = startBody.IndexOf(
+        "trueFlightHeartbeatCancellation?.Cancel();",
+        StringComparison.Ordinal);
+    var replacementPublish = startBody.IndexOf(
+        "trueFlightHeartbeatCancellation = cancellation;",
+        StringComparison.Ordinal);
+    Assert(replacementCancel >= 0 && replacementPublish > replacementCancel,
+        "replacement must cancel the previous CTS while the state lock still owns it");
+    Assert(stopBody.Contains(
+            "            cancellation?.Cancel();\n        }\n",
+            StringComparison.Ordinal) &&
+           !stopBody.Contains(
+               "        }\n        cancellation?.Cancel();",
+               StringComparison.Ordinal),
+        "stop must not cancel after releasing the state lock because the worker may already dispose the CTS");
+}
+
+static void TrueFlightDisableWaitsForConfirmedRestoration() =>
+    TrueFlightDisableWaitsForConfirmedRestorationAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightDisableWaitsForConfirmedRestorationAsync()
+{
+    using var temp = new TempHome();
+    var session = new HostSession("true-flight-restoration-poll-test");
+    var instanceId = Guid.Parse("66778899-aabb-ccdd-eeff-001122334455");
+    var token = Enumerable.Range(3, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("6d", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var instance = new BridgeInstance(target, instanceId, token, hash, "bridge.dll", "injector.exe", "progress.json");
+    instance.SetPort(port);
+    SetActiveBridge(session.Runtime, instance, connected: true);
+    var commands = new List<string>();
+
+    var server = Task.Run(async () =>
+    {
+        for (var index = 0; index < 2; ++index)
+        {
+            using var accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = accepted.GetStream();
+            using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            _ = await reader.ReadLineAsync();
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new
+            {
+                success = true,
+                stage = "hello",
+                message = "ok",
+                metadata = new
+                {
+                    pid = 4242,
+                    instance_id = instanceId.ToString("N"),
+                    bridge_hash = hash,
+                    protocol_version = 1
+                }
+            }));
+            commands.Add(await reader.ReadLineAsync() ?? "");
+            await writer.WriteLineAsync(index == 0
+                ? TrueFlightStatusJson(enabled: false, restoring: true)
+                : TrueFlightStatusJson(enabled: false, restoreConfirmed: true));
+        }
+    });
+
+    var result = await session.SetTrueFlightAsync(false).WaitAsync(TimeSpan.FromSeconds(3));
+    await server;
+    Assert(result.Success && session.TrueFlightStatus.IsRestored,
+        "disable must remain pending until a status response confirms restoration");
+    Assert(commands.Count == 2 &&
+           commands[0].Contains("\"type\":\"true_flight_set\"", StringComparison.Ordinal) &&
+           commands[1] == "{\"type\":\"true_flight_status\"}",
+        "restoration should issue a disable command followed by a bounded status poll");
+
+    typeof(RuntimeBridgeService).GetField(
+        "activeInstance",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+        .SetValue(session.Runtime, null);
+    session.Dispose();
+}
+
+static void TrueFlightRejectedOnlineAdmissionRollsBack() =>
+    TrueFlightRejectedOnlineAdmissionRollsBackAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightRejectedOnlineAdmissionRollsBackAsync()
+{
+    using var temp = new TempHome();
+    var session = new HostSession("true-flight-online-rejection-test");
+    var instanceId = Guid.Parse("778899aa-bbcc-ddee-ff00-112233445566");
+    var token = Enumerable.Range(7, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("7e", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var instance = new BridgeInstance(
+        target,
+        instanceId,
+        token,
+        hash,
+        "bridge.dll",
+        "injector.exe",
+        "progress.json");
+    instance.SetPort(((IPEndPoint)listener.LocalEndpoint).Port);
+    SetActiveBridge(session.Runtime, instance, connected: true);
+    var commands = new List<string>();
+
+    var server = Task.Run(async () =>
+    {
+        for (var index = 0; index < 2; ++index)
+        {
+            commands.Add(await ServeBridgeCommandAsync(
+                listener,
+                instanceId,
+                hash,
+                TrueFlightStatusJson(enabled: false, restoreConfirmed: true)));
+        }
+    });
+
+    var pending = new TrueFlightNativeStatus(
+        Enabled: true,
+        Restoring: false,
+        RestoreConfirmed: false,
+        NetworkBackendReady: true,
+        NetworkSessionDetected: true,
+        NetworkTransportObserved: true,
+        ServerReplyObserved: true,
+        ServerAccepted: false,
+        ServerAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+        OnlineVerified: false,
+        AuthorityConfirmation: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+        ReplicationRoute: TrueFlightNativeStatus.ExpectedReplicationRoute,
+        NetworkPayloadSchemaValid: true,
+        ExactFlyingInputSubmitted: true,
+        OutboundFlyingServerFrame: 450,
+        AuthoritativeFlyingServerFrame: -1,
+        AuthoritativeConfirmationFresh: false);
+    var method = typeof(HostSession).GetMethod(
+        "WaitForTrueFlightServerAcceptanceUnderGateAsync",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("server acceptance wait method missing");
+    var task = (Task<HostCommandResult>)(method.Invoke(
+        session,
+        [pending, CancellationToken.None])
+        ?? throw new InvalidOperationException("server acceptance wait did not return a task"));
+    var result = await task.WaitAsync(TimeSpan.FromSeconds(3));
+    await server;
+
+    Assert(!result.Success && result.RestorationConfirmed == true && session.TrueFlightStatus.IsRestored,
+        "withdrawn online activation must fail and restore rather than remain locally enabled");
+    Assert(result.Message.Contains("before the server confirmed acceptance", StringComparison.Ordinal) &&
+           commands.Count == 2 &&
+           commands[0] == "{\"type\":\"true_flight_heartbeat\"}" &&
+           commands[1].Contains("\"type\":\"true_flight_set\",\"enabled\":false", StringComparison.Ordinal),
+        "online admission must renew once, observe withdrawal, and send a fail-closed disable");
+
+    typeof(RuntimeBridgeService).GetField(
+        "activeInstance",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+        .SetValue(session.Runtime, null);
+    session.Dispose();
 }
 
 static void LegacyAutoMaterialMigratesOn()
@@ -2399,7 +3103,27 @@ static void UiSnapshotExposesPaintStudioAndExternalModules()
     {
         Mods = new ModsSnapshot(
             new AutoPaintModSnapshot(Available: true, Running: true),
-            new PaintStudioModSnapshot(Available: true)),
+            new PaintStudioModSnapshot(Available: true),
+            new TrueFlightModSnapshot(
+                Available: true,
+                LocalActive: true,
+                Restoring: false,
+                RestoreConfirmed: false,
+                NetworkBackendReady: true,
+                NetworkSessionDetected: true,
+                NetworkTransportObserved: true,
+                ServerReplyObserved: true,
+                ServerAccepted: false,
+                ServerAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+                OnlineVerified: false,
+                AuthorityConfirmation: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+                ReplicationRoute: TrueFlightNativeStatus.ExpectedReplicationRoute,
+                NetworkPayloadSchemaValid: true,
+                ExactFlyingInputSubmitted: true,
+                OutboundFlyingServerFrame: 410,
+                AuthoritativeFlyingServerFrame: -1,
+                AuthoritativeConfirmationFresh: false,
+                Message: "True Flight is enabled.")),
         PaintStudio = new PaintStudioSnapshot(
             DetailResolutionPercent: 175,
             Presets: [new PaintPresetSnapshot("Detailed", "2026-07-17T12:00:00.0000000+00:00")],
@@ -2425,12 +3149,37 @@ static void UiSnapshotExposesPaintStudioAndExternalModules()
     var mods = document.RootElement.GetProperty("mods");
     var autoPaint = mods.GetProperty("autoPaint");
     var paintStudioMod = mods.GetProperty("paintStudio");
+    var trueFlight = mods.GetProperty("trueFlight");
     var paintStudio = document.RootElement.GetProperty("paintStudio");
     var externalModule = document.RootElement.GetProperty("externalModules")[0];
 
     Assert(autoPaint.GetProperty("available").GetBoolean(), "auto paint module should expose bridge availability");
     Assert(autoPaint.GetProperty("running").GetBoolean(), "auto paint module should expose its action state");
     Assert(paintStudioMod.GetProperty("available").GetBoolean(), "Paint Studio should be exposed as an available built-in module");
+    Assert(trueFlight.GetProperty("available").GetBoolean() &&
+           trueFlight.GetProperty("localActive").GetBoolean() &&
+           trueFlight.GetProperty("enabled").GetBoolean() &&
+           !trueFlight.GetProperty("restoring").GetBoolean() &&
+           !trueFlight.GetProperty("restoreConfirmed").GetBoolean() &&
+           trueFlight.GetProperty("networkBackendReady").GetBoolean() &&
+           trueFlight.GetProperty("networkPayloadSchemaValid").GetBoolean() &&
+           trueFlight.GetProperty("networkSessionDetected").GetBoolean() &&
+           trueFlight.GetProperty("networkTransportObserved").GetBoolean() &&
+           trueFlight.GetProperty("exactFlyingInputSubmitted").GetBoolean() &&
+           trueFlight.GetProperty("outboundFlyingServerFrame").GetInt32() == 410 &&
+           trueFlight.GetProperty("serverReplyObserved").GetBoolean() &&
+           trueFlight.GetProperty("authoritativeFlyingServerFrame").GetInt32() == -1 &&
+           !trueFlight.GetProperty("authoritativeConfirmationFresh").GetBoolean() &&
+           !trueFlight.GetProperty("serverAccepted").GetBoolean() &&
+           trueFlight.GetProperty("serverAcceptance").GetString() ==
+               TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed &&
+           !trueFlight.GetProperty("onlineVerified").GetBoolean() &&
+           trueFlight.GetProperty("authorityConfirmation").GetString() ==
+               TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed &&
+           trueFlight.GetProperty("replicationRoute").GetString() ==
+               TrueFlightNativeStatus.ExpectedReplicationRoute &&
+           trueFlight.GetProperty("message").GetString() == "True Flight is enabled.",
+        "True Flight should expose compatibility enabled state separately from restoration and online evidence");
     Assert(paintStudio.GetProperty("detailResolutionPercent").GetInt32() == 175,
         "Paint Studio should expose its detail resolution");
     Assert(paintStudio.GetProperty("canUndoSettings").GetBoolean() &&
@@ -2473,6 +3222,9 @@ static void WebUiExposesModMenuModules()
         "the mod menu should expose Auto Paint as its own module");
     Assert(index.Contains("data-module-target=\"paint-studio\"", StringComparison.Ordinal),
         "the mod menu should expose Paint Studio as its own module");
+    Assert(index.Contains("data-module-target=\"true-flight\"", StringComparison.Ordinal) &&
+           index.Contains("id=\"module-true-flight\"", StringComparison.Ordinal),
+        "the mod menu should expose True Flight as its own module");
     Assert(index.Contains("id=\"module-app\"", StringComparison.Ordinal),
         "shared app settings should remain available as a separate module");
     Assert(index.Contains("id=\"paint-start\"", StringComparison.Ordinal) &&
@@ -2497,6 +3249,42 @@ static void WebUiExposesModMenuModules()
            app.Contains("deletePaintPreset", StringComparison.Ordinal) &&
            app.Contains("undoPaintSettings", StringComparison.Ordinal),
         "Paint Studio should expose save, apply, delete, and undo actions");
+    Assert(index.Contains("data-hotkey-key=\"flight.toggleHotkey\"", StringComparison.Ordinal),
+        "True Flight should expose its F5 hotkey setting");
+    Assert(index.Contains("<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>", StringComparison.Ordinal) &&
+           index.Contains("<kbd>Space</kbd>", StringComparison.Ordinal) &&
+           index.Contains("<kbd>Ctrl</kbd>", StringComparison.Ordinal) &&
+           index.Contains("Local activation is not online proof", StringComparison.OrdinalIgnoreCase) &&
+           app.Contains("localActive", StringComparison.Ordinal) &&
+           app.Contains("networkBackendReady", StringComparison.Ordinal) &&
+           app.Contains("networkPayloadSchemaValid", StringComparison.Ordinal) &&
+           app.Contains("networkSessionDetected", StringComparison.Ordinal) &&
+           app.Contains("networkTransportObserved", StringComparison.Ordinal) &&
+           app.Contains("exactFlyingInputSubmitted", StringComparison.Ordinal) &&
+           app.Contains("outboundFlyingServerFrame", StringComparison.Ordinal) &&
+           app.Contains("serverReplyObserved", StringComparison.Ordinal) &&
+           app.Contains("authoritativeFlyingServerFrame", StringComparison.Ordinal) &&
+           app.Contains("authoritativeConfirmationFresh", StringComparison.Ordinal) &&
+           app.Contains("serverAccepted", StringComparison.Ordinal) &&
+           app.Contains("serverAcceptance", StringComparison.Ordinal) &&
+           app.Contains("onlineVerified", StringComparison.Ordinal) &&
+           app.Contains("trueFlightServerAcceptance === \"remote_server_mode_confirmed\"", StringComparison.Ordinal) &&
+           app.Contains("trueFlightAuthorityConfirmation === \"remote_server_mode_confirmed\"", StringComparison.Ordinal) &&
+           app.Contains("trueFlightAuthoritativeFlyingServerFrame > trueFlightOutboundFlyingServerFrame", StringComparison.Ordinal) &&
+           app.Contains("trueFlightNetworkSession && !trueFlightServerAccepted", StringComparison.Ordinal) &&
+           app.Contains("? \"online.verified\"", StringComparison.Ordinal) &&
+           app.Contains("replicationRoute", StringComparison.Ordinal),
+        "True Flight should separate local activation, pending admission, acceptance, and verified online evidence");
+    Assert(!index.Contains("<kbd>Shift</kbd>", StringComparison.Ordinal) &&
+           !index.Contains("flight-speed", StringComparison.Ordinal) &&
+           !index.Contains("flight-boost", StringComparison.Ordinal),
+        "True Flight must not advertise unsupported speed or boost behavior");
+    Assert(!index.Contains("flight-no-collision", StringComparison.Ordinal) &&
+           !app.Contains("flight.noCollision", StringComparison.Ordinal),
+        "True Flight must not expose a client-only collision option");
+    Assert(app.Contains("send(\"setTrueFlight\", { enabled })", StringComparison.Ordinal) &&
+           app.Contains("flight.toggleHotkey", StringComparison.Ordinal),
+        "True Flight should send its runtime command contract and bind every supported setting");
     Assert(app.Contains("externalModules", StringComparison.Ordinal) &&
            app.Contains("moduleDiagnostics", StringComparison.Ordinal) &&
            app.Contains("reloadModules", StringComparison.Ordinal) &&
@@ -2772,11 +3560,11 @@ static void SettingsClampBatchSliders()
 
 static void HotkeyValidationRejectsDuplicates()
 {
-    var hotkeys = new HotkeySet("F1", "F1", "F3", "F4");
+    var hotkeys = new HotkeySet("F1", "F1", "F3", "F4", "F5");
     Assert(!hotkeys.TryValidate(out var message), "duplicate hotkeys should be rejected");
     Assert(message.Contains("duplicated", StringComparison.OrdinalIgnoreCase), "duplicate message should explain the problem");
 
-    var invalid = new HotkeySet("A", "F2", "F3", "F4");
+    var invalid = new HotkeySet("A", "F2", "F3", "F4", "F5");
     Assert(!invalid.TryValidate(out _), "non-function hotkeys should be rejected");
 }
 
@@ -3506,6 +4294,548 @@ static async Task BridgeClientSendsHelloBeforeCommandAsync()
     Assert(rejectedCommand.Length == 0, "client must not send an application command after a rejected token");
 }
 
+static void TrueFlightBridgeCommandsAreAuthenticatedAndCanonical() =>
+    TrueFlightBridgeCommandsAreAuthenticatedAndCanonicalAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightBridgeCommandsAreAuthenticatedAndCanonicalAsync()
+{
+    var instanceId = Guid.Parse("33445566-7788-99aa-bbcc-ddeeff001122");
+    var token = Enumerable.Range(5, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("9a", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var endpoint = new BridgeEndpoint("127.0.0.1", port, instanceId, token, hash, BridgeProtocolV1.Version);
+    var commands = new List<string>();
+    var server = Task.Run(async () =>
+    {
+        for (var index = 0; index != 4; ++index)
+        {
+            using var accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = accepted.GetStream();
+            using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            var hello = await reader.ReadLineAsync();
+            using var helloDocument = JsonDocument.Parse(hello ?? "");
+            Assert(helloDocument.RootElement.GetProperty("type").GetString() == "hello",
+                "each True Flight request must authenticate before its command");
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new
+            {
+                success = true,
+                stage = "hello",
+                message = "ok",
+                metadata = new
+                {
+                    pid = 4242,
+                    instance_id = instanceId.ToString("N"),
+                    bridge_hash = hash,
+                    protocol_version = 1
+                }
+            }));
+            commands.Add(await reader.ReadLineAsync() ?? "");
+            if (index == 3)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(1100));
+                continue;
+            }
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new
+            {
+                success = true,
+                stage = "true_flight",
+                message = "ok",
+                metadata = new
+                {
+                    pid = 4242,
+                    enabled = true,
+                    restoring = false,
+                    restore_confirmed = false,
+                    network_backend_ready = true,
+                    network_payload_schema_valid = true,
+                    network_session_detected = false,
+                    network_transport_observed = false,
+                    exact_flying_input_submitted = false,
+                    outbound_flying_server_frame = -1,
+                    server_reply_observed = false,
+                    authoritative_flying_server_frame = -1,
+                    authoritative_confirmation_fresh = false,
+                    server_accepted = false,
+                    server_acceptance = TrueFlightNativeStatus.AcceptanceNotObserved,
+                    online_verified = false,
+                    authority_confirmation = "not_observed",
+                    replication_route = TrueFlightNativeStatus.ExpectedReplicationRoute
+                }
+            }));
+        }
+    });
+
+    var client = new BridgeClient(endpoint, 4242);
+    var setReply = await client.SetTrueFlightAsync(true);
+    var statusReply = await client.GetTrueFlightStatusAsync();
+    var heartbeatReply = await client.SendTrueFlightHeartbeatAsync();
+    var timeoutWatch = Stopwatch.StartNew();
+    var timedOutHeartbeat = await client.SendTrueFlightHeartbeatAsync();
+    timeoutWatch.Stop();
+    await server;
+
+    Assert(TrueFlightProtocol.TryReadEnabled(setReply, out var setEnabled, out _) && setEnabled &&
+           TrueFlightProtocol.TryReadEnabled(statusReply, out var statusEnabled, out _) && statusEnabled &&
+           TrueFlightProtocol.TryReadEnabled(heartbeatReply, out var heartbeatEnabled, out _) && heartbeatEnabled,
+        "set, status, and heartbeat must accept strict native enabled metadata");
+    using (var set = JsonDocument.Parse(commands[0]))
+    {
+        Assert(set.RootElement.EnumerateObject().Count() == 2 &&
+               set.RootElement.GetProperty("type").GetString() == "true_flight_set" &&
+               set.RootElement.GetProperty("enabled").GetBoolean(),
+            "true_flight_set must contain exactly type and enabled");
+        Assert(!set.RootElement.TryGetProperty("speed", out _) &&
+               !set.RootElement.TryGetProperty("boost_multiplier", out _),
+            "the managed payload must not claim unsupported online speed or boost control");
+    }
+    Assert(commands[1] == "{\"type\":\"true_flight_status\"}", "status payload must be canonical");
+    Assert(commands[2] == "{\"type\":\"true_flight_heartbeat\"}" &&
+           commands[3] == "{\"type\":\"true_flight_heartbeat\"}",
+        "heartbeat payload must be canonical");
+    Assert(!timedOutHeartbeat.Ok && timedOutHeartbeat.Stage == "transport_error" &&
+           timeoutWatch.Elapsed < TimeSpan.FromMilliseconds(1000),
+        "heartbeat transport must fail closed in under one second");
+}
+
+static void StaleTrueFlightReplyCannotEnableReplacementBridge() =>
+    StaleTrueFlightReplyCannotEnableReplacementBridgeAsync().GetAwaiter().GetResult();
+
+static async Task StaleTrueFlightReplyCannotEnableReplacementBridgeAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("stale-true-flight-reply-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var oldInstanceId = Guid.Parse("44556677-8899-aabb-ccdd-eeff00112233");
+    var replacementInstanceId = Guid.Parse("55667788-99aa-bbcc-ddee-ff0011223344");
+    var token = Enumerable.Range(7, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("7b", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var oldInstance = new BridgeInstance(target, oldInstanceId, token, hash, "old.dll", "injector.exe", "old.json");
+    oldInstance.SetPort(port);
+    var replacement = new BridgeInstance(target, replacementInstanceId, token, hash, "new.dll", "injector.exe", "new.json");
+    replacement.SetPort(port == 65535 ? 65534 : port + 1);
+    SetActiveBridge(service, oldInstance, connected: true);
+
+    var commandReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var server = Task.Run(async () =>
+    {
+        using var accepted = await listener.AcceptTcpClientAsync();
+        await using var stream = accepted.GetStream();
+        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        _ = await reader.ReadLineAsync();
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            success = true,
+            stage = "hello",
+            message = "ok",
+            metadata = new
+            {
+                pid = 4242,
+                instance_id = oldInstanceId.ToString("N"),
+                bridge_hash = hash,
+                protocol_version = 1
+            }
+        }));
+        _ = await reader.ReadLineAsync();
+        commandReceived.SetResult();
+        await releaseResponse.Task;
+        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"true_flight_set\",\"message\":\"enabled\",\"metadata\":{\"pid\":4242,\"enabled\":true}}");
+    });
+
+    var request = service.SetTrueFlightAsync(true);
+    await commandReceived.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    SetActiveBridge(service, replacement, connected: true);
+    releaseResponse.SetResult();
+    var reply = await request;
+    await server;
+
+    Assert(!reply.Ok && reply.Stage == "stale_bridge" &&
+           !TrueFlightProtocol.TryReadEnabled(reply, out _, out _),
+        "a delayed old-instance response must not be accepted as enabled");
+    Assert(service.ActiveResearchBridgeIdentity?.InstanceId == replacementInstanceId && service.IsConnected,
+        "a stale flight response must preserve the replacement bridge");
+}
+
+static void TrueFlightRequestsWaitForBridgeReplacementCleanup() =>
+    TrueFlightRequestsWaitForBridgeReplacementCleanupAsync().GetAwaiter().GetResult();
+
+static async Task TrueFlightRequestsWaitForBridgeReplacementCleanupAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("true-flight-bridge-mutation-barrier-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var oldInstanceId = Guid.Parse("60718293-a4b5-c6d7-e8f9-001122334455");
+    var replacementInstanceId = Guid.Parse("718293a4-b5c6-d7e8-f900-112233445566");
+    var token = Enumerable.Range(9, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("6c", 32));
+    using var oldListener = new TcpListener(IPAddress.Loopback, 0);
+    using var replacementListener = new TcpListener(IPAddress.Loopback, 0);
+    oldListener.Start();
+    replacementListener.Start();
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var oldInstance = new BridgeInstance(
+        target,
+        oldInstanceId,
+        token,
+        hash,
+        "old.dll",
+        "injector.exe",
+        "old.json");
+    oldInstance.SetPort(((IPEndPoint)oldListener.LocalEndpoint).Port);
+    var replacement = new BridgeInstance(
+        target,
+        replacementInstanceId,
+        token,
+        hash,
+        "replacement.dll",
+        "injector.exe",
+        "replacement.json");
+    replacement.SetPort(((IPEndPoint)replacementListener.LocalEndpoint).Port);
+    SetActiveBridge(service, oldInstance, connected: true);
+
+    var gate = (SemaphoreSlim)(typeof(RuntimeBridgeService).GetField(
+        "bridgeMutationGate",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?.GetValue(service) ?? throw new InvalidOperationException("bridgeMutationGate missing"));
+    await gate.WaitAsync();
+    var set = service.SetTrueFlightAsync(true);
+    var status = service.GetTrueFlightStatusAsync();
+    var heartbeat = service.SendTrueFlightHeartbeatAsync();
+    Assert(!set.IsCompleted && !status.IsCompleted && !heartbeat.IsCompleted && !oldListener.Pending(),
+        "every True Flight request must wait while replacement cleanup owns the mutation gate");
+
+    SetActiveBridge(service, replacement, connected: true);
+    var commands = new List<string>();
+    var server = Task.Run(async () =>
+    {
+        for (var index = 0; index != 3; ++index)
+        {
+            commands.Add(await ServeBridgeCommandAsync(
+                replacementListener,
+                replacementInstanceId,
+                hash,
+                TrueFlightStatusJson(enabled: true)));
+        }
+    });
+    gate.Release();
+
+    var replies = await Task.WhenAll(set, status, heartbeat).WaitAsync(TimeSpan.FromSeconds(3));
+    await server;
+    Assert(!oldListener.Pending(),
+        "an enable admitted during replacement cleanup must never land on the retired bridge");
+    Assert(replies.All(reply => reply.Ok && reply.InstanceId == replacementInstanceId),
+        "queued True Flight requests must bind to the replacement identity after cleanup");
+    Assert(commands.Count(command => command.Contains("\"type\":\"true_flight_set\"", StringComparison.Ordinal)) == 1 &&
+           commands.Contains("{\"type\":\"true_flight_status\"}", StringComparer.Ordinal) &&
+           commands.Contains("{\"type\":\"true_flight_heartbeat\"}", StringComparer.Ordinal),
+        "set, status, and heartbeat must all cross the same bridge-mutation barrier");
+}
+
+static void BridgeReplacementAuthenticatesOldInstanceTeardown() =>
+    BridgeReplacementAuthenticatesOldInstanceTeardownAsync().GetAwaiter().GetResult();
+
+static async Task BridgeReplacementAuthenticatesOldInstanceTeardownAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("bridge-replacement-old-teardown-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var method = typeof(RuntimeBridgeService).GetMethod(
+        "PreparePreviousBridgeForReplacement",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("replacement teardown method missing");
+    var token = Enumerable.Range(13, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("4e", 32));
+    var target = CurrentTestProcessIdentity();
+    var processId = target.ProcessId;
+
+    using var confirmedListener = new TcpListener(IPAddress.Loopback, 0);
+    confirmedListener.Start();
+    var confirmedId = Guid.Parse("93a4b5c6-d7e8-f900-1122-334455667788");
+    var confirmed = new BridgeInstance(
+        target,
+        confirmedId,
+        token,
+        hash,
+        "old-confirmed.dll",
+        "injector.exe",
+        "old-confirmed.json");
+    confirmed.SetPort(((IPEndPoint)confirmedListener.LocalEndpoint).Port);
+    var confirmedCommands = new List<string>();
+    var confirmedServer = Task.Run(async () =>
+    {
+        confirmedCommands.Add(await ServeBridgeCommandAsync(
+            confirmedListener,
+            confirmedId,
+            hash,
+            TrueFlightStatusJson(
+                enabled: false,
+                restoreConfirmed: true,
+                processId: processId),
+            processId));
+        confirmedCommands.Add(await ServeBridgeCommandAsync(
+            confirmedListener,
+            confirmedId,
+            hash,
+            JsonSerializer.Serialize(new
+            {
+                success = true,
+                stage = "shutdown",
+                message = "ok",
+                metadata = new { pid = processId, true_flight_restored = true }
+            }),
+            processId));
+    });
+    var confirmedResult = await Task.Run(() => method.Invoke(
+        service,
+        [confirmed, CancellationToken.None])).WaitAsync(TimeSpan.FromSeconds(3));
+    await confirmedServer;
+    Assert(confirmedResult?.ToString() == "RestorationAndTeardownConfirmed" &&
+           confirmedCommands.Count == 2 &&
+           confirmedCommands[0].Contains("\"type\":\"true_flight_set\"", StringComparison.Ordinal) &&
+           confirmedCommands[1] == "{\"type\":\"shutdown\"}",
+        "replacement must restore and authenticated-shutdown the old instance before publication");
+
+    using var failedListener = new TcpListener(IPAddress.Loopback, 0);
+    failedListener.Start();
+    var failedId = Guid.Parse("b5c6d7e8-f900-1122-3344-5566778899aa");
+    var failed = new BridgeInstance(
+        target,
+        failedId,
+        token,
+        hash,
+        "old-failed.dll",
+        "injector.exe",
+        "old-failed.json");
+    failed.SetPort(((IPEndPoint)failedListener.LocalEndpoint).Port);
+    var failedServer = Task.Run(async () =>
+    {
+        _ = await ServeBridgeCommandAsync(
+            failedListener,
+            failedId,
+            hash,
+            TrueFlightStatusJson(
+                enabled: false,
+                restoreConfirmed: true,
+                processId: processId),
+            processId);
+        _ = await ServeBridgeCommandAsync(
+            failedListener,
+            failedId,
+            hash,
+            JsonSerializer.Serialize(new
+            {
+                success = false,
+                stage = "shutdown_hook_remove_failed",
+                message = "hook teardown failed",
+                metadata = new { pid = processId, true_flight_restored = true }
+            }),
+            processId);
+    });
+    var failedResult = await Task.Run(() => method.Invoke(
+        service,
+        [failed, CancellationToken.None])).WaitAsync(TimeSpan.FromSeconds(3));
+    await failedServer;
+    Assert(failedResult?.ToString() == "Blocked",
+        "replacement must remain blocked when old-instance hook teardown fails despite restored flight");
+}
+
+static void BridgeReplacementReapsOnlyExpiredExactTargetIdentities() =>
+    BridgeReplacementReapsOnlyExpiredExactTargetIdentitiesAsync().GetAwaiter().GetResult();
+
+static async Task BridgeReplacementReapsOnlyExpiredExactTargetIdentitiesAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("bridge-replacement-expired-target-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var method = typeof(RuntimeBridgeService).GetMethod(
+        "PreparePreviousBridgeForReplacement",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("replacement cleanup method missing");
+    var unpublishMethod = typeof(RuntimeBridgeService).GetMethod(
+        "UnpublishPreviousBridgeAfterCleanup",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("replacement unpublish method missing");
+    var liveTarget = CurrentTestProcessIdentity();
+    var staleCreationTarget = TargetProcessIdentity.Create(
+        liveTarget.ProcessId,
+        liveTarget.CreationTimeUtcFileTime == long.MaxValue
+            ? liveTarget.CreationTimeUtcFileTime - 1
+            : liveTarget.CreationTimeUtcFileTime + 1,
+        liveTarget.ExecutablePath);
+    var stalePathTarget = TargetProcessIdentity.Create(
+        liveTarget.ProcessId,
+        liveTarget.CreationTimeUtcFileTime,
+        Path.Combine(Path.GetTempPath(), "expired-game-process.exe"));
+    var token = Enumerable.Range(31, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("8a", 32));
+
+    BridgeInstance CreatePrevious(TargetProcessIdentity target, Guid id)
+    {
+        var instance = new BridgeInstance(
+            target,
+            id,
+            token,
+            hash,
+            "old.dll",
+            "injector.exe",
+            "old.json");
+        instance.SetPort(1);
+        return instance;
+    }
+
+    var staleCreation = CreatePrevious(
+        staleCreationTarget,
+        Guid.Parse("c6d7e8f9-0011-2233-4455-66778899aabb"));
+    var stalePath = new BridgeInstance(
+        stalePathTarget,
+        Guid.Parse("d7e8f900-1122-3344-5566-778899aabbcc"),
+        token,
+        hash,
+        "old-path-unverifiable.dll",
+        "injector.exe",
+        "old-path-unverifiable.json");
+    var staleCreationOutcome = await Task.Run(() => method.Invoke(
+        service,
+        [staleCreation, CancellationToken.None]));
+    var stalePathOutcome = await Task.Run(() => method.Invoke(
+        service,
+        [stalePath, CancellationToken.None]));
+    Assert(staleCreationOutcome?.ToString() == "PreviousProcessExited",
+        "a reused PID with a different creation time must retire the unreachable stale bridge");
+    SetActiveBridge(service, staleCreation, connected: false);
+    _ = unpublishMethod.Invoke(service, [staleCreation, staleCreationOutcome]);
+    Assert(!service.HasActiveBridgeInstance,
+        "an expired exact process identity must be unpublished so the restarted game can attach");
+    Assert(stalePathOutcome?.ToString() == "Blocked",
+        "an executable-path mismatch on the same PID and creation time must remain fail-closed");
+
+    var liveWithoutEndpoint = new BridgeInstance(
+        liveTarget,
+        Guid.Parse("e8f90011-2233-4455-6677-8899aabbccdd"),
+        token,
+        hash,
+        "old-live.dll",
+        "injector.exe",
+        "old-live.json");
+    var liveOutcome = await Task.Run(() => method.Invoke(
+        service,
+        [liveWithoutEndpoint, CancellationToken.None]));
+    Assert(liveOutcome?.ToString() == "Blocked",
+        "a still-live exact target without an authenticated endpoint must remain fail-closed");
+    SetActiveBridge(service, liveWithoutEndpoint, connected: false);
+    _ = unpublishMethod.Invoke(service, [liveWithoutEndpoint, liveOutcome]);
+    Assert(service.HasActiveBridgeInstance,
+        "a blocked cleanup outcome must never unpublish a still-live or unverifiable target");
+}
+
+static void BridgeReplacementFailurePreservesConfirmedRestoration() =>
+    BridgeReplacementFailurePreservesConfirmedRestorationAsync().GetAwaiter().GetResult();
+
+static async Task BridgeReplacementFailurePreservesConfirmedRestorationAsync()
+{
+    using var temp = new TempHome();
+    using var session = new HostSession("bridge-replacement-restoration-proof-test");
+    var cleanupMethod = typeof(RuntimeBridgeService).GetMethod(
+        "PreparePreviousBridgeForReplacement",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("replacement cleanup method missing");
+    var unpublishMethod = typeof(RuntimeBridgeService).GetMethod(
+        "UnpublishPreviousBridgeAfterCleanup",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("replacement unpublish method missing");
+    var setStateMethod = typeof(HostSession).GetMethod(
+        "SetTrueFlightState",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("True Flight state method missing");
+    var target = CurrentTestProcessIdentity();
+    var processId = target.ProcessId;
+    var token = Enumerable.Range(47, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("9b", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var oldId = Guid.Parse("f9001122-3344-5566-7788-99aabbccddee");
+    var previous = new BridgeInstance(
+        target,
+        oldId,
+        token,
+        hash,
+        "old-confirmed.dll",
+        "injector.exe",
+        "old-confirmed.json");
+    previous.SetPort(((IPEndPoint)listener.LocalEndpoint).Port);
+    SetActiveBridge(session.Runtime, previous, connected: true);
+    _ = setStateMethod.Invoke(session,
+    [
+        new TrueFlightNativeStatus(
+            Enabled: true,
+            Restoring: false,
+            RestoreConfirmed: false,
+            NetworkBackendReady: true,
+            NetworkSessionDetected: false,
+            NetworkTransportObserved: false,
+            ServerReplyObserved: false,
+            ServerAccepted: false,
+            ServerAcceptance: TrueFlightNativeStatus.AcceptanceNotObserved,
+            OnlineVerified: false,
+            AuthorityConfirmation: "not_observed",
+            ReplicationRoute: TrueFlightNativeStatus.ExpectedReplicationRoute,
+            NetworkPayloadSchemaValid: true,
+            ExactFlyingInputSubmitted: false,
+            OutboundFlyingServerFrame: -1,
+            AuthoritativeFlyingServerFrame: -1,
+            AuthoritativeConfirmationFresh: false),
+        true,
+        "True Flight is active."
+    ]);
+
+    var server = Task.Run(async () =>
+    {
+        _ = await ServeBridgeCommandAsync(
+            listener,
+            oldId,
+            hash,
+            TrueFlightStatusJson(
+                enabled: false,
+                restoreConfirmed: true,
+                processId: processId),
+            processId);
+        _ = await ServeBridgeCommandAsync(
+            listener,
+            oldId,
+            hash,
+            JsonSerializer.Serialize(new
+            {
+                success = true,
+                stage = "shutdown",
+                message = "ok",
+                metadata = new { pid = processId, true_flight_restored = true }
+            }),
+            processId);
+    });
+    var cleanupOutcome = await Task.Run(() => cleanupMethod.Invoke(
+        session.Runtime,
+        [previous, CancellationToken.None])).WaitAsync(TimeSpan.FromSeconds(3));
+    await server;
+    Assert(cleanupOutcome?.ToString() == "RestorationAndTeardownConfirmed",
+        "the old bridge must strictly confirm restoration and teardown before retirement");
+
+    // The injector failure branches return after this retirement without publishing a replacement.
+    _ = unpublishMethod.Invoke(session.Runtime, [previous, cleanupOutcome]);
+    Assert(!session.Runtime.HasActiveBridgeInstance && session.TrueFlightStatus.IsRestored,
+        "confirmed old-bridge restoration must survive publication failure of its replacement");
+    var close = await session.ShutdownBridgeWithResultAsync().WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(close.Success && close.RestorationConfirmed == true,
+        "close must preserve confirmed restoration when replacement injection left no active bridge");
+}
+
 static void BridgeShutdownClientOutlivesNativeQuiescenceBudget() =>
     BridgeShutdownClientOutlivesNativeQuiescenceBudgetAsync().GetAwaiter().GetResult();
 
@@ -3561,21 +4891,23 @@ static async Task BridgeShutdownClientOutlivesNativeQuiescenceBudgetAsync()
             metadata = new { pid = 4242, instance_id = instanceId.ToString("N"), bridge_hash = hash, protocol_version = 1 }
         }));
         _ = await reader.ReadLineAsync();
-        await Task.Delay(TimeSpan.FromMilliseconds(5500));
+        // Latest native teardown can consume 2.5s restoring flight, 7s draining
+        // paint, and 0.5s draining hook callbacks before transport overhead.
+        await Task.Delay(TimeSpan.FromMilliseconds(10500));
         try
         {
             await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242}}");
         }
         catch (IOException)
         {
-            // The pre-fix five-second client timeout closes the connection before this response.
+            // The pre-fix ten-second client timeout closes the connection before this response.
         }
     });
 
     var reply = await new BridgeClient(endpoint, 4242).ShutdownAsync();
     await server;
     Assert(reply.Ok && reply.Success,
-        "the managed shutdown budget must exceed the native five-second paint-quiescence budget");
+        "the managed shutdown budget must exceed native restore, paint, and hook quiescence budgets combined");
 }
 
 static void BridgeShutdownPermitsFreshInstance() => BridgeShutdownPermitsFreshInstanceAsync().GetAwaiter().GetResult();
@@ -3622,7 +4954,7 @@ static async Task BridgeShutdownPermitsFreshInstanceAsync()
             metadata = new { pid = 4242, instance_id = instanceId.ToString("N"), bridge_hash = hash, protocol_version = 1 }
         }));
         command = await reader.ReadLineAsync() ?? "";
-        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242}}");
+        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242,\"true_flight_restored\":true}}");
     });
 
     var reply = await service.ShutdownAsync();
@@ -3630,6 +4962,134 @@ static async Task BridgeShutdownPermitsFreshInstanceAsync()
     Assert(reply.Ok && reply.Success, "authenticated shutdown should succeed");
     Assert(command == "{\"type\":\"shutdown\"}", "shutdown command missing");
     Assert(!service.HasActiveBridgeInstance, "successful shutdown must release the controller instance for reinjection");
+}
+
+static void BridgeShutdownRequiresFlightRestorationConfirmation() =>
+    BridgeShutdownRequiresFlightRestorationConfirmationAsync().GetAwaiter().GetResult();
+
+static async Task BridgeShutdownRequiresFlightRestorationConfirmationAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("bridge-shutdown-restoration-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var instanceId = Guid.Parse("10213243-5465-7687-98a9-bacbdcedfe0f");
+    var token = Enumerable.Range(2, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("bc", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var instance = new BridgeInstance(target, instanceId, token, hash, "bridge.dll", "injector.exe", "progress.json");
+    instance.SetPort(port);
+    SetActiveBridge(service, instance, connected: true);
+
+    var server = Task.Run(async () =>
+    {
+        using var accepted = await listener.AcceptTcpClientAsync();
+        await using var stream = accepted.GetStream();
+        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        _ = await reader.ReadLineAsync();
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            success = true,
+            stage = "hello",
+            message = "ok",
+            metadata = new { pid = 4242, instance_id = instanceId.ToString("N"), bridge_hash = hash, protocol_version = 1 }
+        }));
+        _ = await reader.ReadLineAsync();
+        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242,\"true_flight_restored\":false}}");
+    });
+
+    var reply = await service.ShutdownAsync();
+    await server;
+    Assert(reply.Ok && !reply.Success && reply.Stage == "shutdown_restore_unconfirmed",
+        "top-level shutdown success must be downgraded when native restoration is false");
+    Assert(!service.HasActiveBridgeInstance && !service.IsConnected,
+        "an authenticated shutdown failure must unpublish the exact stopped bridge while preserving the failure result");
+}
+
+static void BridgeShutdownFailurePreservesFlightRestorationConfirmation() =>
+    BridgeShutdownFailurePreservesFlightRestorationConfirmationAsync().GetAwaiter().GetResult();
+
+static async Task BridgeShutdownFailurePreservesFlightRestorationConfirmationAsync()
+{
+    using var temp = new TempHome();
+    using var session = new HostSession("bridge-shutdown-independent-restoration-test");
+    var instanceId = Guid.Parse("8293a4b5-c6d7-e8f9-0011-223344556677");
+    var token = Enumerable.Range(11, BridgeStartBlockV1.TokenLength).Select(value => (byte)value).ToArray();
+    var hash = string.Concat(Enumerable.Repeat("5d", 32));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var target = TargetProcessIdentity.Create(4242, 1, Path.Combine(Path.GetTempPath(), "game.exe"));
+    var instance = new BridgeInstance(
+        target,
+        instanceId,
+        token,
+        hash,
+        "bridge.dll",
+        "injector.exe",
+        "progress.json");
+    instance.SetPort(((IPEndPoint)listener.LocalEndpoint).Port);
+    SetActiveBridge(session.Runtime, instance, connected: true);
+
+    var shutdownFailure = JsonSerializer.Serialize(new
+    {
+        success = false,
+        stage = "shutdown_hook_remove_failed",
+        message = "hook teardown was not confirmed",
+        metadata = new { pid = 4242, true_flight_restored = true }
+    });
+    var commands = new List<string>();
+    var server = Task.Run(async () =>
+    {
+        commands.Add(await ServeBridgeCommandAsync(
+            listener,
+            instanceId,
+            hash,
+            TrueFlightStatusJson(enabled: false, restoreConfirmed: true)));
+        commands.Add(await ServeBridgeCommandAsync(listener, instanceId, hash, shutdownFailure));
+    });
+
+    var result = await session.ShutdownBridgeWithResultAsync().WaitAsync(TimeSpan.FromSeconds(3));
+    await server;
+    Assert(!result.Success && result.RestorationConfirmed == true && session.TrueFlightStatus.IsRestored,
+        "a teardown failure must not erase strict restoration confirmed by disable and shutdown metadata");
+    Assert(commands.Count == 2 &&
+           commands[0].Contains("\"type\":\"true_flight_set\"", StringComparison.Ordinal) &&
+           commands[1] == "{\"type\":\"shutdown\"}",
+        "managed close must restore flight before requesting bridge teardown");
+    Assert(!session.Runtime.HasActiveBridgeInstance,
+        "an authenticated shutdown reply must unpublish the stopped listener even when teardown failed");
+
+    var cleanup = await CloseCleanupCoordinator.RunAsync(
+        _ => Task.CompletedTask,
+        _ => Task.FromResult(result),
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(1));
+    Assert(cleanup.ShutdownAttempted && !cleanup.ShutdownSucceeded && cleanup.RestorationConfirmed,
+        "close cleanup must report teardown failure separately from confirmed flight restoration");
+}
+
+static void BridgeShutdownSerializesWithBridgeMutation() =>
+    BridgeShutdownSerializesWithBridgeMutationAsync().GetAwaiter().GetResult();
+
+static async Task BridgeShutdownSerializesWithBridgeMutationAsync()
+{
+    using var temp = new TempHome();
+    var paths = new AppPaths("bridge-global-mutation-gate-test");
+    var service = new RuntimeBridgeService(paths, new RuntimeLog(paths));
+    var gate = (SemaphoreSlim)(typeof(RuntimeBridgeService).GetField(
+        "bridgeMutationGate",
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+        ?.GetValue(service) ?? throw new InvalidOperationException("bridgeMutationGate missing"));
+    await gate.WaitAsync();
+    var shutdown = service.ShutdownAsync();
+    Assert(!shutdown.IsCompleted, "shutdown must queue behind an active bridge mutation");
+    gate.Release();
+    var reply = await shutdown.WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(!reply.Ok && reply.Stage == "not_connected",
+        "serialized shutdown should execute after the mutation gate is released");
 }
 
 static void StaleBridgeShutdownPreservesReplacementInstance() =>
@@ -3683,7 +5143,7 @@ static async Task StaleBridgeShutdownPreservesReplacementInstanceAsync()
         _ = await reader.ReadLineAsync();
         shutdownReceived.SetResult();
         await releaseShutdownResponse.Task;
-        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242}}");
+        await writer.WriteLineAsync("{\"success\":true,\"stage\":\"shutdown\",\"message\":\"ok\",\"metadata\":{\"pid\":4242,\"true_flight_restored\":true}}");
     });
 
     var shutdownTask = service.ShutdownAsync();
@@ -4201,6 +5661,69 @@ static void WebStartupLifecycleStabilizesAfterNavigationAndUiReady()
     Assert(lifecycle.MarkNavigationSucceeded(second, 202), "navigation after uiReady must request one stabilization");
 }
 
+static void TrueFlightProductionLifecycleIsWiredFailClosed()
+{
+    var repository = FindRepositoryRoot();
+    var mainForm = File.ReadAllText(Path.Combine(
+        repository,
+        "src", "csharp", "MecchaCamouflage.WebHost", "MainForm.cs"));
+    var session = File.ReadAllText(Path.Combine(
+        repository,
+        "src", "csharp", "MecchaCamouflage.Controller", "HostSession.cs"));
+    var runtime = File.ReadAllText(Path.Combine(
+        repository,
+        "src", "csharp", "MecchaCamouflage.Controller", "RuntimeBridgeService.cs"));
+    var nativeBridge = File.ReadAllText(Path.Combine(
+        repository,
+        "src", "native", "bridge", "bridge.cpp"));
+
+    Assert(mainForm.Contains("private const int HotkeyTrueFlight = 5;", StringComparison.Ordinal) &&
+           mainForm.Contains("(HotkeyTrueFlight, session.Settings.Flight.ToggleHotkey)", StringComparison.Ordinal) &&
+           mainForm.Contains("case HotkeyTrueFlight:", StringComparison.Ordinal) &&
+           mainForm.Contains("session.ToggleTrueFlightAsync()", StringComparison.Ordinal) &&
+           mainForm.Contains("id <= 5", StringComparison.Ordinal),
+        "F5 must register, dispatch, and unregister through the same global hotkey path");
+    Assert(mainForm.Contains("case \"setTrueFlight\":", StringComparison.Ordinal) &&
+           mainForm.Contains("RequiredSingleBoolean(command.Payload, \"enabled\")", StringComparison.Ordinal),
+        "the web command must accept only the strict enabled boolean payload");
+    Assert(session.Contains("new PeriodicTimer(TrueFlightHeartbeatInterval)", StringComparison.Ordinal) &&
+           session.Contains("TimeSpan.FromMilliseconds(400)", StringComparison.Ordinal) &&
+           session.Contains("SendTrueFlightHeartbeatAsync", StringComparison.Ordinal),
+        "an enabled flight lease must be renewed on a dedicated sub-second heartbeat");
+    Assert(session.Contains("TrueFlightProtocol.TryReadStatus", StringComparison.Ordinal) &&
+           !session.Contains("SetTrueFlightRuntimeState", StringComparison.Ordinal),
+        "strict native status metadata must replace the former freely assignable runtime flag");
+    Assert(session.Contains("TrueFlightServerAcceptanceTimeout", StringComparison.Ordinal) &&
+           session.Contains("WaitForTrueFlightServerAcceptanceUnderGateAsync", StringComparison.Ordinal) &&
+           session.Contains("RollBackUnacceptedTrueFlightUnderGateAsync", StringComparison.Ordinal) &&
+           session.Contains("The server did not confirm True Flight acceptance before timeout.", StringComparison.Ordinal),
+        "online True Flight must have a bounded server-acceptance wait and fail-closed rollback");
+    Assert(session.Contains("A previous native lease may carry evidence from an earlier", StringComparison.Ordinal) &&
+           session.Contains("True Flight could not clear the previous native lease", StringComparison.Ordinal),
+        "a new managed enable must clear the old native lease before trusting network evidence");
+    Assert(nativeBridge.Contains("\\\"true_flight_online_verification_supported\\\":true", StringComparison.Ordinal) &&
+           nativeBridge.Contains("\\\"true_flight_online_verified\\\":false", StringComparison.Ordinal) &&
+           !nativeBridge.Contains("\\\"true_flight_online_verified\\\":true", StringComparison.Ordinal),
+        "capabilities may advertise online verification support but must not claim a live verified session");
+
+    var shutdownStart = session.IndexOf("public async Task ShutdownBridgeAsync", StringComparison.Ordinal);
+    var restore = session.IndexOf("SendTrueFlightSetUnderGateAsync", shutdownStart, StringComparison.Ordinal);
+    var shutdown = session.IndexOf("Runtime.ShutdownAsync", shutdownStart, StringComparison.Ordinal);
+    Assert(shutdownStart >= 0 && restore > shutdownStart && shutdown > restore,
+        "bridge shutdown must attempt native flight restoration before stopping the bridge");
+    Assert(mainForm.Contains("session.BeginCloseAdmission()", StringComparison.Ordinal) &&
+           mainForm.Contains("DrainBridgeWarmupAsync", StringComparison.Ordinal) &&
+           session.Contains("bridgeWarmupGate.WaitAsync(cancellationToken)", StringComparison.Ordinal),
+        "app close must close admission and drain bridge warmup before native shutdown");
+    Assert(runtime.Contains("PreparePreviousBridgeForReplacement", StringComparison.Ordinal) &&
+           runtime.Contains("previous.Endpoint", StringComparison.Ordinal) &&
+           runtime.Contains("bridgeMutationGate", StringComparison.Ordinal) &&
+           runtime.Contains("NotifyBridgeInvalidated", StringComparison.Ordinal),
+        "bridge replacement must serialize mutation, confirm old-instance cleanup, and invalidate host state");
+    Assert(!mainForm.Contains(".GetAwaiter().GetResult()", StringComparison.Ordinal),
+        "the WinForms UI path must never synchronously wait for flight network work");
+}
+
 static void WebHostEnforcesOneSettingsWriter()
 {
     var root = FindRepositoryRoot();
@@ -4311,6 +5834,51 @@ static void ConfigureLiveProgressSession(HostSession session, string preferredPr
     startedField.SetValue(session, DateTimeOffset.UtcNow.AddSeconds(-1));
     serverProgressField.SetValue(session, true);
     paintRunningProperty.SetValue(session, true);
+}
+
+static async Task<string> ServeBridgeCommandAsync(
+    TcpListener listener,
+    Guid instanceId,
+    string hash,
+    string response,
+    int processId = 4242)
+{
+    using var accepted = await listener.AcceptTcpClientAsync();
+    await using var stream = accepted.GetStream();
+    using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+    await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true)
+    {
+        AutoFlush = true
+    };
+    _ = await reader.ReadLineAsync();
+    await writer.WriteLineAsync(JsonSerializer.Serialize(new
+    {
+        success = true,
+        stage = "hello",
+        message = "ok",
+        metadata = new
+        {
+            pid = processId,
+            instance_id = instanceId.ToString("N"),
+            bridge_hash = hash,
+            protocol_version = 1
+        }
+    }));
+    var command = await reader.ReadLineAsync() ?? "";
+    await writer.WriteLineAsync(response);
+    return command;
+}
+
+static TargetProcessIdentity CurrentTestProcessIdentity()
+{
+    using var process = Process.GetCurrentProcess();
+    var executablePath = process.MainModule?.FileName ?? Environment.ProcessPath;
+    if (string.IsNullOrWhiteSpace(executablePath))
+        throw new InvalidOperationException("The current test process executable path is unavailable.");
+    return TargetProcessIdentity.Create(
+        process.Id,
+        process.StartTime.ToUniversalTime().ToFileTimeUtc(),
+        executablePath);
 }
 
 static void SetActiveBridge(RuntimeBridgeService service, BridgeInstance instance, bool connected)

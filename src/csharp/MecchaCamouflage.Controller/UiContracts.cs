@@ -19,13 +19,64 @@ public sealed record UiSnapshot(
 
 public sealed record ModsSnapshot(
     AutoPaintModSnapshot AutoPaint,
-    PaintStudioModSnapshot PaintStudio);
+    PaintStudioModSnapshot PaintStudio,
+    TrueFlightModSnapshot TrueFlight);
 
 public sealed record AutoPaintModSnapshot(
     bool Available,
     bool Running);
 
 public sealed record PaintStudioModSnapshot(bool Available);
+
+public sealed record TrueFlightModSnapshot(
+    bool Available,
+    bool LocalActive,
+    bool Restoring,
+    bool RestoreConfirmed,
+    bool NetworkBackendReady,
+    bool NetworkSessionDetected,
+    bool NetworkTransportObserved,
+    bool ServerReplyObserved,
+    bool ServerAccepted,
+    string ServerAcceptance,
+    bool OnlineVerified,
+    string AuthorityConfirmation,
+    string ReplicationRoute,
+    bool NetworkPayloadSchemaValid,
+    bool ExactFlyingInputSubmitted,
+    int OutboundFlyingServerFrame,
+    int AuthoritativeFlyingServerFrame,
+    bool AuthoritativeConfirmationFresh,
+    string Message)
+{
+    // Preserve the v1 JSON/C# compatibility surface while making it explicit that
+    // native local activation is not proof of online replication.
+    public bool Enabled => LocalActive;
+
+    public TrueFlightModSnapshot(bool Available, bool Enabled, string Message)
+        : this(
+            Available,
+            LocalActive: Enabled,
+            Restoring: false,
+            RestoreConfirmed: !Enabled,
+            NetworkBackendReady: false,
+            NetworkSessionDetected: false,
+            NetworkTransportObserved: false,
+            ServerReplyObserved: false,
+            ServerAccepted: false,
+            ServerAcceptance: TrueFlightNativeStatus.AcceptanceNotObserved,
+            OnlineVerified: false,
+            AuthorityConfirmation: "unknown",
+            ReplicationRoute: "unknown",
+            NetworkPayloadSchemaValid: false,
+            ExactFlyingInputSubmitted: false,
+            OutboundFlyingServerFrame: -1,
+            AuthoritativeFlyingServerFrame: -1,
+            AuthoritativeConfirmationFresh: false,
+            Message)
+    {
+    }
+}
 
 public sealed record PaintStudioSnapshot(
     int DetailResolutionPercent,
@@ -74,7 +125,10 @@ public sealed record RuntimeSnapshot(
     bool ProgressVisible,
     DiagnosticsSnapshot Diagnostics);
 
-public sealed record SettingsSnapshot(PaintSnapshot Paint, AppSnapshot App);
+public sealed record SettingsSnapshot(
+    PaintSnapshot Paint,
+    FlightSnapshot Flight,
+    AppSnapshot App);
 
 public sealed record PaintSnapshot(
     double Brush1SizeTexels,
@@ -93,6 +147,8 @@ public sealed record PaintSnapshot(
     double FillRoughness,
     bool UsesFill);
 
+public sealed record FlightSnapshot(string ToggleHotkey);
+
 public sealed record AppSnapshot(
     string ProcessName,
     bool AlwaysOnTop,
@@ -109,7 +165,10 @@ public sealed record ResetSnapshot(
 
 public sealed record LocaleSnapshot(string Code, string NativeName);
 
-public sealed record HostCommandResult(bool Success, string Message = "");
+public sealed record HostCommandResult(
+    bool Success,
+    string Message = "",
+    bool? RestorationConfirmed = null);
 
 public sealed record SettingChange(string Key, JsonElement Value);
 
@@ -151,10 +210,20 @@ public sealed record ProgressSnapshot(
     int LocalPackedQueueDrainCurrentQueue = -1,
     double LocalPackedQueueDrainStrokesPerSec = -1.0);
 
-public sealed record HotkeySet(string Start, string Preview, string UnPreview, string Stop)
+public sealed record HotkeySet(
+    string Start,
+    string Preview,
+    string UnPreview,
+    string Stop,
+    string FlightToggle)
 {
     public static HotkeySet From(AppSettings settings) =>
-        new(settings.StartHotkey, settings.PreviewHotkey, settings.UnPreviewHotkey, settings.StopHotkey);
+        new(
+            settings.StartHotkey,
+            settings.PreviewHotkey,
+            settings.UnPreviewHotkey,
+            settings.StopHotkey,
+            settings.Flight.ToggleHotkey);
 
     public void ApplyTo(AppSettings settings)
     {
@@ -162,12 +231,13 @@ public sealed record HotkeySet(string Start, string Preview, string UnPreview, s
         settings.PreviewHotkey = Preview;
         settings.UnPreviewHotkey = UnPreview;
         settings.StopHotkey = Stop;
+        settings.Flight.ToggleHotkey = FlightToggle;
     }
 
     public bool TryValidate(out string message)
     {
         message = "";
-        var values = new[] { Start, Preview, UnPreview, Stop };
+        var values = new[] { Start, Preview, UnPreview, Stop, FlightToggle };
         foreach (var value in values)
         {
             if (!IsFunctionKey(value))

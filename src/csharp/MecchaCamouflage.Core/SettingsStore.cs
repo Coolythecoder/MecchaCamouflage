@@ -115,6 +115,14 @@ public sealed class SettingsStore
         settings.UnPreviewHotkey = ReadString(root, "unpreview_hotkey", settings.UnPreviewHotkey);
         settings.LogRetentionDays = ReadInt(root, "log_retention_days", settings.LogRetentionDays);
 
+        var flight = settings.Flight;
+        flight.ToggleHotkey = ReadString(root, "flight_toggle_hotkey", flight.ToggleHotkey);
+        if (sourceLayoutVersion < AppSettings.CurrentLayoutVersion &&
+            !root.ContainsKey("flight_toggle_hotkey"))
+        {
+            flight.ToggleHotkey = FirstFreeFlightHotkey(settings);
+        }
+
         var paint = settings.Paint;
         paint.Brush1SizeTexels = ReadDouble(root, "brush_1_size_texels", paint.Brush1SizeTexels);
         paint.DetailResolutionPercent = ReadInt(root, "detail_resolution_percent", paint.DetailResolutionPercent);
@@ -220,6 +228,7 @@ public sealed class SettingsStore
         "language" or "log_retention_days" or "game_process_name" or
         "always_on_top" or "opacity" or "theme_color" or
         "start_hotkey" or "paint_hotkey" or "preview_hotkey" or "unpreview_hotkey" or "stop_hotkey" or
+        "flight_toggle_hotkey" or
         "brush_1_size_texels" or "brush_2_size_texels" or "stroke_size_texels" or
         "detail_resolution_percent" or "coverage_step_texels" or
         "pacing_mode" or "packed_batch_delay_ms" or "packed_batch_limit" or "packed_batch_pacing_ms" or
@@ -272,6 +281,8 @@ public sealed class SettingsStore
             settings.UnPreviewHotkey = defaults.UnPreviewHotkey;
         if (string.IsNullOrWhiteSpace(settings.StopHotkey))
             settings.StopHotkey = defaults.StopHotkey;
+        if (string.IsNullOrWhiteSpace(settings.Flight.ToggleHotkey))
+            settings.Flight.ToggleHotkey = defaults.Flight.ToggleHotkey;
 
         settings.Paint.Brush1SizeTexels = Math.Clamp(settings.Paint.Brush1SizeTexels, 10.0, 30.0);
         settings.Paint.Brush2SizeTexels = Math.Clamp(settings.Paint.Brush2SizeTexels, 5.0, 10.0);
@@ -312,6 +323,24 @@ public sealed class SettingsStore
             settings.Paint.AutoMaterial = defaults.Paint.AutoMaterial;
     }
 
+    private static string FirstFreeFlightHotkey(AppSettings settings)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            settings.StartHotkey.Trim(),
+            settings.PreviewHotkey.Trim(),
+            settings.UnPreviewHotkey.Trim(),
+            settings.StopHotkey.Trim()
+        };
+        foreach (var number in Enumerable.Range(5, 20).Concat(Enumerable.Range(1, 4)))
+        {
+            var candidate = $"F{number}";
+            if (!used.Contains(candidate))
+                return candidate;
+        }
+        return "F5";
+    }
+
     private static object ToConfigDto(AppSettings settings) => new
     {
         layout_version = settings.LayoutVersion,
@@ -329,6 +358,7 @@ public sealed class SettingsStore
         preview_hotkey = settings.PreviewHotkey,
         unpreview_hotkey = settings.UnPreviewHotkey,
         stop_hotkey = settings.StopHotkey,
+        flight_toggle_hotkey = settings.Flight.ToggleHotkey,
         brush_1_size_texels = settings.Paint.Brush1SizeTexels,
         brush_2_size_texels = settings.Paint.Brush2SizeTexels,
         detail_resolution_percent = settings.Paint.DetailResolutionPercent,

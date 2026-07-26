@@ -15,12 +15,14 @@ public sealed class MainForm : Form
     private const string WebUiHostName = "meccha.localhost";
     private const string WebUiStartUri = "https://meccha.localhost/index.html";
     private static readonly TimeSpan UiReadyTimeout = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan CloseCleanupTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan CloseWarmupDrainTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan CloseShutdownTimeout = HostSession.ShutdownCleanupTimeout;
     private static readonly TimeSpan StaleModuleHostAge = TimeSpan.FromDays(1);
     private const int HotkeyStart = 1;
     private const int HotkeyPreview = 2;
     private const int HotkeyUnPreview = 3;
     private const int HotkeyStop = 4;
+    private const int HotkeyTrueFlight = 5;
     private const int WmHotkey = 0x0312;
     private const uint ModNoRepeat = 0x4000;
 
@@ -35,6 +37,9 @@ public sealed class MainForm : Form
     private readonly HashSet<string> moduleVirtualHosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModuleDescriptor> moduleVirtualHostModules =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly object bridgeWarmupTaskGate = new();
+    private readonly CancellationTokenSource bridgeWarmupCancellation = new();
+    private Task? bridgeWarmupTask;
     private string? moduleHostStagingDirectory;
     private WebView2? webView;
     private readonly System.Windows.Forms.Timer statusTimer = new() { Interval = 2000 };
@@ -50,7 +55,7 @@ public sealed class MainForm : Form
     private bool moduleNetworkTransition;
     private long moduleSnapshotEpoch;
     private bool closeCleanupStarted;
-    private bool closeCleanupComplete;
+    private bool closeCleanupFinished;
 
     public MainForm(HostSession session)
     {
@@ -93,7 +98,7 @@ public sealed class MainForm : Form
         Move += (_, _) => PersistWindowSnapshot();
         statusTimer.Tick += async (_, _) =>
         {
-            statusTimer.Interval = session.PaintRunning ? 500 : 2000;
+            statusTimer.Interval = session.PaintRunning || session.TrueFlightEnabled ? 500 : 2000;
             if (webReady)
                 StartBridgeWarmup();
             await PushSnapshotAsync();
@@ -104,13 +109,14 @@ public sealed class MainForm : Form
 
     private async void HandleFormClosingAsync(object? sender, FormClosingEventArgs args)
     {
+        session.BeginCloseAdmission();
         webReady = false;
         statusTimer.Stop();
         CancelUiReadyTimeout();
         PersistWindowSnapshot();
         UnregisterHotkeys();
 
-        if (closeCleanupComplete)
+        if (closeCleanupFinished)
             return;
 
         args.Cancel = true;
@@ -118,18 +124,36 @@ public sealed class MainForm : Form
             return;
         closeCleanupStarted = true;
 
-        using var cleanupTimeout = new CancellationTokenSource(CloseCleanupTimeout);
         try
         {
-            await session.ShutdownBridgeAsync(cleanupTimeout.Token);
+            var cleanup = await CloseCleanupCoordinator.RunAsync(
+                DrainBridgeWarmupAsync,
+                session.ShutdownBridgeWithResultAsync,
+                CloseWarmupDrainTimeout,
+                CloseShutdownTimeout);
+            if (!string.IsNullOrWhiteSpace(cleanup.DrainFailure))
+                session.Log.Warn(cleanup.DrainFailure);
+            if (!cleanup.RestorationConfirmed)
+            {
+                session.Log.Error(
+                    "App close is proceeding without claiming confirmed native restoration: " +
+                    cleanup.ShutdownMessage);
+            }
+            else if (!cleanup.ShutdownSucceeded)
+            {
+                session.Log.Warn(
+                    "True Flight restoration was confirmed, but bridge shutdown did not complete: " +
+                    cleanup.ShutdownMessage);
+            }
         }
         catch (Exception ex)
         {
-            session.Log.Warn("App close cleanup did not complete: " + ex.Message);
+            session.Log.Error(
+                "App close is proceeding without claiming confirmed native restoration: " + ex.Message);
         }
         finally
         {
-            closeCleanupComplete = true;
+            closeCleanupFinished = true;
             if (!IsDisposed && IsHandleCreated)
             {
                 try
@@ -692,18 +716,48 @@ public sealed class MainForm : Form
     {
         if (!webReady)
             return;
-        _ = Task.Run(async () =>
+        lock (bridgeWarmupTaskGate)
         {
-            try
+            if (bridgeWarmupCancellation.IsCancellationRequested ||
+                bridgeWarmupTask is { IsCompleted: false })
             {
-                await session.WarmupBridgeAsync();
-                if (session.Runtime.IsConnected)
-                    RequestHotkeyRegistrationAfterAttach();
+                return;
             }
-            catch (OperationCanceledException)
+            bridgeWarmupTask = Task.Run(async () =>
             {
-            }
-        });
+                try
+                {
+                    await session.WarmupBridgeAsync(bridgeWarmupCancellation.Token);
+                    if (session.Runtime.IsConnected)
+                        RequestHotkeyRegistrationAfterAttach();
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    private async Task DrainBridgeWarmupAsync(CancellationToken cancellationToken)
+    {
+        bridgeWarmupCancellation.Cancel();
+        Task? task;
+        lock (bridgeWarmupTaskGate)
+            task = bridgeWarmupTask;
+        if (task is null)
+            return;
+        try
+        {
+            await task.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Session close admission canceled the tracked warmup as intended.
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            session.Log.Warn("Bridge warmup drain failed during close: " + ex.Message);
+        }
     }
 
     private void StartUiReadyTimeout()
@@ -1138,6 +1192,9 @@ public sealed class MainForm : Form
                 return ApplyResult(await RunPaintCommandAsync(previewOnly: false, unpreviewOnly: true));
             case "stop":
                 return ApplyResult(await session.StopPaintAsync());
+            case "setTrueFlight":
+                return ApplyResult(await session.SetTrueFlightAsync(
+                    RequiredSingleBoolean(command.Payload, "enabled")));
             case "savePaintPreset":
                 return ApplyResult(session.SavePaintPreset(RequiredString(command.Payload, "name")));
             case "applyPaintPreset":
@@ -1185,6 +1242,18 @@ public sealed class MainForm : Form
             throw new ArgumentException($"{name} must be a string.");
         }
         return value.GetString() ?? "";
+    }
+
+    private static bool RequiredSingleBoolean(JsonElement payload, string name)
+    {
+        if (payload.ValueKind != JsonValueKind.Object ||
+            payload.EnumerateObject().Count() != 1 ||
+            !payload.TryGetProperty(name, out var value) ||
+            value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new ArgumentException($"{name} must be the only payload field and must be a boolean.");
+        }
+        return value.GetBoolean();
     }
 
     private async Task<ModuleDataCommandResult> HandleModuleDataAsync(JsonElement request)
@@ -1315,6 +1384,7 @@ public sealed class MainForm : Form
             session.UpdateSetting("app.previewHotkey", JsonSerializer.SerializeToElement(oldHotkeys.Preview));
             session.UpdateSetting("app.unpreviewHotkey", JsonSerializer.SerializeToElement(oldHotkeys.UnPreview));
             session.UpdateSetting("app.stopHotkey", JsonSerializer.SerializeToElement(oldHotkeys.Stop));
+            session.UpdateSetting("flight.toggleHotkey", JsonSerializer.SerializeToElement(oldHotkeys.FlightToggle));
             TryRegisterHotkeys(out _);
             result = new HostCommandResult(false, message);
         }
@@ -1381,7 +1451,9 @@ public sealed class MainForm : Form
         var section = payload.GetProperty("section").GetString() ?? "";
         var oldHotkeys = HotkeySet.From(session.Settings);
         var result = session.ResetSection(section);
-        if (result.Success && section.Equals("app", StringComparison.OrdinalIgnoreCase))
+        if (result.Success &&
+            (section.Equals("app", StringComparison.OrdinalIgnoreCase) ||
+             section.Equals("flight", StringComparison.OrdinalIgnoreCase)))
             result = ReconcileChangedHotkeys(oldHotkeys);
         ApplyWindowSettings();
         return ApplyResult(result);
@@ -1445,6 +1517,9 @@ public sealed class MainForm : Form
                 break;
             case HotkeyStop:
                 _ = await session.StopPaintAsync();
+                break;
+            case HotkeyTrueFlight:
+                _ = await session.ToggleTrueFlightAsync();
                 break;
         }
         await PushSnapshotAsync();
@@ -1666,7 +1741,8 @@ public sealed class MainForm : Form
             (HotkeyStart, session.Settings.StartHotkey),
             (HotkeyPreview, session.Settings.PreviewHotkey),
             (HotkeyUnPreview, session.Settings.UnPreviewHotkey),
-            (HotkeyStop, session.Settings.StopHotkey)
+            (HotkeyStop, session.Settings.StopHotkey),
+            (HotkeyTrueFlight, session.Settings.Flight.ToggleHotkey)
         };
         foreach (var (id, key) in keys)
         {
@@ -1694,7 +1770,7 @@ public sealed class MainForm : Form
         hotkeysRegistered = false;
         if (!IsHandleCreated)
             return;
-        for (var id = 1; id <= 4; ++id)
+        for (var id = 1; id <= 5; ++id)
             UnregisterHotKey(Handle, id);
     }
 
@@ -1712,6 +1788,7 @@ public sealed class MainForm : Form
         yield return new SettingChange("app.previewHotkey", JsonSerializer.SerializeToElement(oldHotkeys.Preview, JsonOptions));
         yield return new SettingChange("app.unpreviewHotkey", JsonSerializer.SerializeToElement(oldHotkeys.UnPreview, JsonOptions));
         yield return new SettingChange("app.stopHotkey", JsonSerializer.SerializeToElement(oldHotkeys.Stop, JsonOptions));
+        yield return new SettingChange("flight.toggleHotkey", JsonSerializer.SerializeToElement(oldHotkeys.FlightToggle, JsonOptions));
     }
 
     [DllImport("user32.dll", SetLastError = true)]

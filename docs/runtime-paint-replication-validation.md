@@ -23,9 +23,60 @@ research build script when those capabilities are required.
 - **Unverified**: plausible or observed once, but insufficient for a product or
   release claim.
 
-## update2.8.0 build contract
+## update3.3.0 build contract
 
-The latest statically revalidated target is the 17 July 2026 Steam release
+The current exact-gated target is the 26 July 2026 Steam release
+`update3.3.0`, public Build ID `24396565`, depot `4704691`, manifest
+`788404145099908491`. The release label comes from the
+[official Steam announcement](https://store.steampowered.com/news/app/4704690/view/1839041357033614);
+the Build ID mapping is also recorded by
+[SteamDB](https://steamdb.info/patchnotes/24396565/). The installed Steam
+manifest and executable were checked independently.
+
+| Executable identity | update3.3.0 value |
+| --- | ---: |
+| SHA-256 | `D289EF3508D8D106A8CEEF29035028A4EF1D177DAE2A1E69788BC938F3D5D27C` |
+| PE timestamp | `0x20DD32B7` |
+| `SizeOfImage` | `0x0AB27000` |
+| PE checksum | `0x0A7606F1` |
+| raw `.text` size | `0x07AD2000` |
+| raw `.text` bridge FNV-1a-style 64 (basis `1469598103934665603`) | `0xE50F7B8ACB0DCAEE` |
+
+The native packed receiver contract for this build is:
+
+| Target | RVA |
+| --- | ---: |
+| `MulticastPackedPaintBatch` thunk | `0x512EB30` |
+| vtable implementation | `0x5158610` |
+| packed decoder | `0x5168C50` |
+| enqueue inner | `0x514BAF0` |
+| compact-stroke expander | `0x514C3F0` |
+| skeletal preflight | `0x5160660` |
+| component-context resolver | `0x3AEA200` |
+| manager resolver | `0x5135B50` |
+| manager enqueue | `0x5177000` |
+| queue coalescer | `0x5176E00` |
+
+The retained internal no-resend research route uses thunk `0x512F880`,
+implementation `0x515C3E0`, stroke constructor `0x51255D0`, and common apply
+function `0x5140540`. Its exact-build gate also accounts for the new four-byte
+`BodyType` member in `FPaintChannelData`, the shifted `TargetChannel`, and the
+shifted runtime-paint component fields. These ABI changes are validated rather
+than inferred from the version label. The packed decoder is additionally
+byte-gated at its version dispatch: `update3.3.0` continues to accept the
+27-byte version 1 compact record and also recognizes the new BodyType-bearing
+version 2 record.
+
+`update3.3.0` also adds the `paintman_hukuyoka` (Plump) skeletal asset. A
+reviewed profile for that mesh is not shipped yet because the current UE 5.6
+mapping dumper did not produce a usable mapping for this build. Auto Paint
+therefore continues to fail closed on that body instead of treating either
+existing profile as compatible. The normal and cube profiles remain subject to
+their live identity checks.
+
+## Retained update2.8.0 build contract
+
+The retained prior target is the 17 July 2026 Steam release
 `update2.8.0`, public Build ID `24256862`, depot `4704691`, manifest
 `4871951631373356969`. The release label comes from the
 [official announcement](https://steamcommunity.com/games/4704690/announcements/detail/711155348639056585);

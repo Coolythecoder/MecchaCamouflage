@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <mutex>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -25,6 +29,471 @@ namespace runtime_contract
     constexpr int MaximumManualNetworkPacingMs = 500;
     constexpr std::uint64_t LocalDispatchCpuBudgetUs = 4'000;
     constexpr int SupportedBrushPipelineVersion = 2;
+    constexpr int TrueFlightMaximumInputCollectionEntries = 2;
+    constexpr int TrueFlightMaximumInputCollectionCapacity = 8;
+    constexpr int TrueFlightMaximumReplicatedHistoryEntries = 256;
+    constexpr int TrueFlightMaximumReplicatedHistoryCapacity = 4096;
+    constexpr std::uint64_t TrueFlightCpfParm = 0x80ULL;
+    constexpr std::uint64_t TrueFlightCpfOutParm = 0x100ULL;
+    constexpr std::uint64_t TrueFlightCpfReturnParm = 0x400ULL;
+    constexpr std::uint64_t TrueFlightCpfDirectionMask =
+        TrueFlightCpfParm | TrueFlightCpfOutParm | TrueFlightCpfReturnParm;
+    constexpr std::uint16_t TrueFlightNoReturnValueOffset = 0xFFFF;
+
+    enum class TrueFlightParameterDirection
+    {
+        Input,
+        Output,
+        Return,
+    };
+
+    constexpr bool true_flight_parameter_direction_valid(
+        std::uint64_t property_flags,
+        TrueFlightParameterDirection expected)
+    {
+        const auto actual = property_flags & TrueFlightCpfDirectionMask;
+        switch (expected)
+        {
+            case TrueFlightParameterDirection::Input:
+                return actual == TrueFlightCpfParm;
+            case TrueFlightParameterDirection::Output:
+                return actual == (TrueFlightCpfParm | TrueFlightCpfOutParm);
+            case TrueFlightParameterDirection::Return:
+                return actual == TrueFlightCpfDirectionMask;
+        }
+        return false;
+    }
+
+    constexpr bool true_flight_ufunction_header_valid(
+        std::uint8_t num_parms,
+        std::uint16_t parms_size,
+        std::uint16_t return_value_offset,
+        int expected_num_parms,
+        int expected_parms_size,
+        std::uint16_t expected_return_value_offset)
+    {
+        return expected_num_parms >= 0 && expected_num_parms <= 255 &&
+               expected_parms_size >= 0 && expected_parms_size <= 65535 &&
+               num_parms == static_cast<std::uint8_t>(expected_num_parms) &&
+               parms_size == static_cast<std::uint16_t>(expected_parms_size) &&
+               return_value_offset == expected_return_value_offset;
+    }
+
+    constexpr bool true_flight_enable_commit_allowed(bool public_admission_open,
+                                                      bool request_cancelled)
+    {
+        return public_admission_open && !request_cancelled;
+    }
+
+    inline std::unique_lock<std::mutex> true_flight_close_public_admission_linearized(
+        std::mutex& lifecycle_mutex,
+        std::atomic<bool>& public_admission)
+    {
+        // The close store and every enable/heartbeat final commit use the same
+        // mutex. Whichever side acquires it first therefore defines the durable
+        // lifecycle order; a close cannot become visible midway through a
+        // commit which already owns the barrier.
+        std::unique_lock<std::mutex> lock(lifecycle_mutex);
+        public_admission.store(false, std::memory_order_release);
+        return lock;
+    }
+
+    struct TrueFlightSharedDispatchState
+    {
+        bool active{false};
+        bool repost_required{false};
+
+        bool try_enter() noexcept
+        {
+            if (active)
+            {
+                return false;
+            }
+            active = true;
+            return true;
+        }
+
+        void request_repost() noexcept
+        {
+            repost_required = true;
+        }
+
+        bool leave() noexcept
+        {
+            active = false;
+            const bool repost = repost_required;
+            repost_required = false;
+            return repost;
+        }
+    };
+
+    constexpr bool true_flight_heartbeat_lease_current(std::uint64_t heartbeat_tick_ms,
+                                                        std::uint64_t now_tick_ms,
+                                                        std::uint64_t lease_ms)
+    {
+        return heartbeat_tick_ms != 0 && lease_ms != 0 &&
+               now_tick_ms >= heartbeat_tick_ms &&
+               now_tick_ms - heartbeat_tick_ms <= lease_ms;
+    }
+
+    constexpr bool true_flight_restore_mode_accepted(bool observed_valid,
+                                                      std::uint32_t observed_comparison_index,
+                                                      std::uint32_t observed_number,
+                                                      bool original_valid,
+                                                      std::uint32_t original_comparison_index,
+                                                      std::uint32_t original_number)
+    {
+        return observed_valid && original_valid &&
+               observed_comparison_index == original_comparison_index &&
+               observed_number == original_number;
+    }
+
+    constexpr bool true_flight_network_evidence_visible(bool enabled,
+                                                         bool restoring)
+    {
+        return enabled && !restoring;
+    }
+
+    constexpr bool true_flight_local_authority_mode_confirmed(
+        bool enabled,
+        bool restoring,
+        bool network_session_detected,
+        bool flying_input_patched,
+        bool authority_available,
+        bool has_authority,
+        bool observed_valid,
+        std::uint32_t observed_comparison_index,
+        std::uint32_t observed_number,
+        bool flying_valid,
+        std::uint32_t flying_comparison_index,
+        std::uint32_t flying_number)
+    {
+        return true_flight_network_evidence_visible(enabled, restoring) &&
+               network_session_detected &&
+               flying_input_patched && authority_available && has_authority &&
+               true_flight_restore_mode_accepted(observed_valid,
+                                                 observed_comparison_index,
+                                                 observed_number,
+                                                 flying_valid,
+                                                 flying_comparison_index,
+                                                  flying_number);
+    }
+
+    // UE 5.6 TDataRewindHistory stores a TArray header and a duplicate
+    // NumFrames field. Requiring all redundant state to agree prevents the
+    // native observer from treating an arbitrary pointer as a typed history.
+    constexpr bool true_flight_rewind_history_header_valid(
+        int data_num,
+        int data_max,
+        int num_frames,
+        int latest_frame,
+        int current_frame,
+        int current_index)
+    {
+        return data_num >= 1 &&
+               data_num <= TrueFlightMaximumReplicatedHistoryEntries &&
+               data_max >= data_num &&
+               data_max <= TrueFlightMaximumReplicatedHistoryCapacity &&
+               num_frames == data_num &&
+               latest_frame >= 0 &&
+               current_frame >= 0 &&
+               current_index >= 0 && current_index < num_frames &&
+               current_index == current_frame % num_frames;
+    }
+
+    // TDataRewindHistory::LatestFrame is the maximum DataType::LocalFrame.
+    // Only the entry at that frame can seed a new enable epoch; an older Flying
+    // entry retained in the ring is stale evidence.
+    constexpr bool true_flight_outbound_marker_is_current(
+        bool mode_matches,
+        int entry_local_frame,
+        int history_latest_frame)
+    {
+        return mode_matches && entry_local_frame >= 0 &&
+               entry_local_frame == history_latest_frame;
+    }
+
+    // A remote confirmation is intentionally stricter than merely observing
+    // an RPC and a later rep-notify. The outgoing typed payload must contain
+    // Flying, and the newest server-authored state at a strictly later server
+    // frame must carry Flying. Same-frame state can precede Mover's FSM update.
+    // Local authority uses the separate contract above.
+    constexpr bool true_flight_remote_server_mode_confirmed(
+        bool enabled,
+        bool restoring,
+        bool network_session_detected,
+        bool network_backend_ready,
+        bool network_payload_schema_valid,
+        bool flying_input_patched,
+        bool exact_flying_input_submitted,
+        bool network_transport_observed,
+        bool server_reply_observed,
+        bool authority_available,
+        bool has_authority,
+        bool requested_mode_is_transition,
+        bool authoritative_mode_matches,
+        bool authoritative_confirmation_fresh,
+        int outbound_server_frame,
+        int authoritative_server_frame)
+    {
+        return true_flight_network_evidence_visible(enabled, restoring) &&
+               network_session_detected && network_backend_ready &&
+               network_payload_schema_valid && flying_input_patched &&
+               exact_flying_input_submitted && network_transport_observed &&
+               server_reply_observed && authority_available && !has_authority &&
+               requested_mode_is_transition && authoritative_mode_matches &&
+               authoritative_confirmation_fresh &&
+               outbound_server_frame >= 0 &&
+               authoritative_server_frame > outbound_server_frame;
+    }
+
+    enum class TrueFlightJobTerminalState : int
+    {
+        Pending = 0,
+        Executing = 1,
+        Cancelled = 2,
+        Committed = 3,
+    };
+
+    inline bool true_flight_job_try_start(
+        std::atomic<TrueFlightJobTerminalState>& state)
+    {
+        auto expected = TrueFlightJobTerminalState::Pending;
+        return state.compare_exchange_strong(expected,
+                                             TrueFlightJobTerminalState::Executing,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire);
+    }
+
+    inline bool true_flight_job_try_cancel(
+        std::atomic<TrueFlightJobTerminalState>& state)
+    {
+        auto current = state.load(std::memory_order_acquire);
+        while (current == TrueFlightJobTerminalState::Pending ||
+               current == TrueFlightJobTerminalState::Executing)
+        {
+            if (state.compare_exchange_weak(current,
+                                            TrueFlightJobTerminalState::Cancelled,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool true_flight_job_try_commit(
+        std::atomic<TrueFlightJobTerminalState>& state)
+    {
+        auto expected = TrueFlightJobTerminalState::Executing;
+        return state.compare_exchange_strong(expected,
+                                             TrueFlightJobTerminalState::Committed,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire);
+    }
+
+    constexpr bool true_flight_dispatch_lane_can_uninstall(
+        bool paint_lane_required,
+        bool flight_runtime_required,
+        int pending_jobs,
+        int executing_jobs,
+        bool registered_jobs)
+    {
+        return !paint_lane_required && !flight_runtime_required &&
+               pending_jobs == 0 && executing_jobs == 0 && !registered_jobs;
+    }
+
+    // A failed ProcessEvent-hook installation may be forgotten only when our
+    // callback was never published, or when the rollback CAS both replaced our
+    // callback and the slot was subsequently observed at the original target.
+    // If another hook replaced ours after a brief publication, it may have
+    // chained the pointer it read and teardown ownership remains unresolved.
+    constexpr bool process_event_install_rollback_confirmed(
+        bool hook_was_published,
+        bool rollback_replaced_hook,
+        bool observed_original_after_rollback,
+        bool original_protection_restored)
+    {
+        const bool callback_removed = !hook_was_published ||
+                                      (rollback_replaced_hook &&
+                                       observed_original_after_rollback);
+        return callback_removed && original_protection_restored;
+    }
+
+    // Merely observing the original target is not proof that a callback which
+    // was once published is no longer chained.  Such a record is removable
+    // only after this bridge has durable evidence that its own CAS restored the
+    // original pointer.  Unpublished records only track page-protection cleanup.
+    constexpr bool process_event_teardown_current_original_confirmed(
+        bool hook_was_published,
+        bool removal_cas_confirmed)
+    {
+        return !hook_was_published || removal_cas_confirmed;
+    }
+
+    // True-flight bridge messages have a deliberately tiny canonical schema.
+    // Parse the top-level object structurally so text embedded in a JSON string
+    // can never masquerade as the enabled field.
+    inline bool parse_canonical_true_flight_request(std::string_view text,
+                                                    std::string_view expected_type,
+                                                    bool requires_enabled,
+                                                    bool& enabled)
+    {
+        enabled = false;
+        std::size_t position = 0;
+        const auto skip_space = [&]() {
+            while (position < text.size() &&
+                   std::isspace(static_cast<unsigned char>(text[position])))
+            {
+                ++position;
+            }
+        };
+        const auto parse_string = [&](std::string_view& value) -> bool {
+            if (position >= text.size() || text[position] != '"')
+            {
+                return false;
+            }
+            const auto start = ++position;
+            while (position < text.size() && text[position] != '"')
+            {
+                const auto byte = static_cast<unsigned char>(text[position]);
+                // The managed contract emits unescaped ASCII keys/type values.
+                // Rejecting escapes keeps this security boundary unambiguous.
+                if (text[position] == '\\' || byte < 0x20)
+                {
+                    return false;
+                }
+                ++position;
+            }
+            if (position >= text.size())
+            {
+                return false;
+            }
+            value = text.substr(start, position - start);
+            ++position;
+            return true;
+        };
+
+        skip_space();
+        if (position >= text.size() || text[position++] != '{')
+        {
+            return false;
+        }
+        bool saw_type = false;
+        bool saw_enabled = false;
+        int field_count = 0;
+        skip_space();
+        while (position < text.size() && text[position] != '}')
+        {
+            if (field_count > 0)
+            {
+                if (text[position++] != ',')
+                {
+                    return false;
+                }
+                skip_space();
+            }
+            std::string_view key{};
+            if (!parse_string(key))
+            {
+                return false;
+            }
+            skip_space();
+            if (position >= text.size() || text[position++] != ':')
+            {
+                return false;
+            }
+            skip_space();
+            if (key == "type")
+            {
+                std::string_view value{};
+                if (saw_type || !parse_string(value) || value != expected_type)
+                {
+                    return false;
+                }
+                saw_type = true;
+            }
+            else if (key == "enabled")
+            {
+                if (!requires_enabled || saw_enabled)
+                {
+                    return false;
+                }
+                if (text.substr(position, 4) == "true")
+                {
+                    enabled = true;
+                    position += 4;
+                }
+                else if (text.substr(position, 5) == "false")
+                {
+                    enabled = false;
+                    position += 5;
+                }
+                else
+                {
+                    return false;
+                }
+                saw_enabled = true;
+            }
+            else
+            {
+                return false;
+            }
+            ++field_count;
+            skip_space();
+            if (position >= text.size() ||
+                (text[position] != ',' && text[position] != '}'))
+            {
+                return false;
+            }
+        }
+        if (position >= text.size() || text[position++] != '}')
+        {
+            return false;
+        }
+        skip_space();
+        return position == text.size() && saw_type &&
+               saw_enabled == requires_enabled &&
+               field_count == (requires_enabled ? 2 : 1);
+    }
+
+    // FMoverDataCollection is a TArray<TSharedPtr<FMoverDataStructBase>> in the
+    // supported Mover build.  The bridge must never follow a malformed array
+    // header while it is intercepting the input-production callback.
+    constexpr bool true_flight_collection_header_valid(int num, int max)
+    {
+        return num >= 1 &&
+               num <= TrueFlightMaximumInputCollectionEntries &&
+               max >= num &&
+               max <= TrueFlightMaximumInputCollectionCapacity;
+    }
+
+    inline bool true_flight_axis_input_valid(double x, double y, double z)
+    {
+        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+               x >= -1.0 && x <= 1.0 &&
+               y >= -1.0 && y <= 1.0 &&
+               z >= -1.0 && z <= 1.0;
+    }
+
+    inline bool true_flight_mover_vector_valid(double x, double y, double z)
+    {
+        constexpr double MaximumReasonableMoverInput = 1.0e9;
+        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+               std::abs(x) <= MaximumReasonableMoverInput &&
+               std::abs(y) <= MaximumReasonableMoverInput &&
+               std::abs(z) <= MaximumReasonableMoverInput;
+    }
+
+    inline bool true_flight_world_vector_valid(double x, double y, double z)
+    {
+        constexpr double MaximumReasonableWorldCoordinate = 1.0e12;
+        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+               std::abs(x) <= MaximumReasonableWorldCoordinate &&
+               std::abs(y) <= MaximumReasonableWorldCoordinate &&
+               std::abs(z) <= MaximumReasonableWorldCoordinate;
+    }
 
     // Packed skeletal strokes carry both a UV-space brush radius and an optional
     // world-space radius.  In the supported Shipping build, compact-stroke

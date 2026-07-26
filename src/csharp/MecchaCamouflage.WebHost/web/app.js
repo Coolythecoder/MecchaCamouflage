@@ -25,7 +25,8 @@ const hotkeyKeys = [
   "app.startHotkey",
   "app.previewHotkey",
   "app.unpreviewHotkey",
-  "app.stopHotkey"
+  "app.stopHotkey",
+  "flight.toggleHotkey"
 ];
 
 let liveSnapshot = null;
@@ -38,6 +39,7 @@ let activeModule = "auto-paint";
 let paintCommandPending = false;
 let stopCommandPending = false;
 let paintStudioCommandPending = "";
+let trueFlightCommandPending = false;
 let moduleManagerCommandPending = false;
 let paintPresetSignature = "";
 let externalModuleInvalidCount = 0;
@@ -245,6 +247,104 @@ function renderModules(snapshot) {
   setButtonDisabled(
     "paint-stop",
     editing || stopCommandPending || (!autoRunning && !paintCommandPending)
+  );
+
+  const trueFlight = objectValue(mods.trueFlight);
+  const trueFlightAvailable = booleanField(
+    trueFlight,
+    ["available"],
+    runtime.process === "attached" && runtime.bridge === "connected"
+  );
+  const trueFlightEnabled = booleanField(trueFlight, ["localActive", "enabled"], false);
+  const trueFlightRestoring = booleanField(trueFlight, ["restoring"], false);
+  const trueFlightRestoreConfirmed = booleanField(trueFlight, ["restoreConfirmed"], false);
+  const trueFlightBackendReady = booleanField(trueFlight, ["networkBackendReady"], false);
+  const trueFlightPayloadSchemaValid =
+    booleanField(trueFlight, ["networkPayloadSchemaValid"], false);
+  const trueFlightNetworkSession = booleanField(trueFlight, ["networkSessionDetected"], false);
+  const trueFlightTransportObserved = booleanField(trueFlight, ["networkTransportObserved"], false);
+  const trueFlightExactFlyingInputSubmitted =
+    booleanField(trueFlight, ["exactFlyingInputSubmitted"], false);
+  const trueFlightOutboundFlyingServerFrame = Number.isInteger(trueFlight.outboundFlyingServerFrame)
+    ? trueFlight.outboundFlyingServerFrame
+    : -1;
+  const trueFlightServerReplyObserved = booleanField(trueFlight, ["serverReplyObserved"], false);
+  const trueFlightAuthoritativeFlyingServerFrame =
+    Number.isInteger(trueFlight.authoritativeFlyingServerFrame)
+      ? trueFlight.authoritativeFlyingServerFrame
+      : -1;
+  const trueFlightAuthoritativeConfirmationFresh =
+    booleanField(trueFlight, ["authoritativeConfirmationFresh"], false);
+  const trueFlightServerAccepted = booleanField(trueFlight, ["serverAccepted"], false);
+  const trueFlightServerAcceptance = safeText(trueFlight.serverAcceptance, 80) || "not_observed";
+  const trueFlightAuthorityConfirmation =
+    safeText(trueFlight.authorityConfirmation, 80) || "not_observed";
+  const trueFlightOnlineVerified =
+    booleanField(trueFlight, ["onlineVerified"], false) &&
+    trueFlightEnabled &&
+    trueFlightBackendReady &&
+    trueFlightPayloadSchemaValid &&
+    trueFlightNetworkSession &&
+    trueFlightTransportObserved &&
+    trueFlightExactFlyingInputSubmitted &&
+    trueFlightOutboundFlyingServerFrame >= 0 &&
+    trueFlightServerReplyObserved &&
+    trueFlightAuthoritativeFlyingServerFrame > trueFlightOutboundFlyingServerFrame &&
+    trueFlightAuthoritativeConfirmationFresh &&
+    trueFlightServerAccepted &&
+    trueFlightServerAcceptance === "remote_server_mode_confirmed" &&
+    trueFlightAuthorityConfirmation === "remote_server_mode_confirmed";
+  const trueFlightRoute = safeText(trueFlight.replicationRoute, 120) || "unknown";
+  setModuleState(
+    "true-flight-state",
+    trueFlightCommandPending
+      ? "busy"
+      : trueFlightRestoring
+        ? "restoring"
+      : trueFlightEnabled
+        ? trueFlightOnlineVerified
+          ? "online.verified"
+          : trueFlightNetworkSession && !trueFlightServerAccepted
+            ? "waiting"
+            : "local.active"
+        : trueFlightAvailable
+          ? "ready"
+          : "waiting"
+  );
+  const trueFlightMessage = stringField(trueFlight, ["message"]);
+  setModuleMessage(
+    "true-flight-message",
+    [
+      trueFlightMessage,
+      `Local active: ${trueFlightEnabled ? "yes" : "no"}`,
+      `Restoring: ${trueFlightRestoring ? "yes" : "no"}`,
+      `Restoration confirmed: ${trueFlightRestoreConfirmed ? "yes" : "no"}`,
+      `Network backend ready: ${trueFlightBackendReady ? "yes" : "no"}`,
+      `Network payload schema valid: ${trueFlightPayloadSchemaValid ? "yes" : "no"}`,
+      `Network server session: ${trueFlightNetworkSession ? "yes" : "no"}`,
+      `Network transport observed: ${trueFlightTransportObserved ? "yes" : "no"}`,
+      `Exact Flying input submitted: ${trueFlightExactFlyingInputSubmitted ? "yes" : "no"}`,
+      `Outbound Flying server frame: ${trueFlightOutboundFlyingServerFrame}`,
+      `Server reply observed: ${trueFlightServerReplyObserved ? "yes" : "no"}`,
+      `Authoritative Flying server frame: ${trueFlightAuthoritativeFlyingServerFrame}`,
+      `Authoritative confirmation fresh: ${trueFlightAuthoritativeConfirmationFresh ? "yes" : "no"}`,
+      `Server accepted: ${trueFlightServerAccepted ? "yes" : "no"}`,
+      `Server acceptance: ${trueFlightServerAcceptance}`,
+      `Authority confirmation: ${trueFlightAuthorityConfirmation}`,
+      `Online verified: ${trueFlightOnlineVerified ? "yes" : "no"}`,
+      `Route: ${trueFlightRoute}`
+    ].filter(Boolean).join(" · ")
+  );
+  const trueFlightToggle = byId("true-flight-toggle");
+  trueFlightToggle.disabled =
+    editing ||
+    trueFlightCommandPending ||
+    trueFlightRestoring ||
+    (!trueFlightEnabled && !trueFlightRestoreConfirmed) ||
+    !trueFlightAvailable;
+  trueFlightToggle.dataset.enabled = String(trueFlightEnabled);
+  trueFlightToggle.textContent = i18n(
+    trueFlightEnabled ? "button.flight.disable" : "button.flight.enable"
   );
 
   renderPaintStudio(snapshot, autoAvailable, autoRunning, autoBusy);
@@ -1223,10 +1323,10 @@ function localizedStatus(value) {
 
 function statusClass(value) {
   const normalized = String(value || "").toLowerCase();
-  if (["attached", "connected", "ready", "running", "complete", "ok", "enabled"].includes(normalized)) {
+  if (["attached", "connected", "ready", "running", "complete", "ok", "enabled", "local.active", "online.verified"].includes(normalized)) {
     return "ok";
   }
-  if (["waiting", "starting", "pending", "busy"].includes(normalized)) {
+  if (["waiting", "starting", "pending", "busy", "restoring"].includes(normalized)) {
     return "wait";
   }
   if (["failed", "error", "cancelled"].includes(normalized)) {
@@ -1257,6 +1357,9 @@ function renderSettings(snapshot) {
   setColor(paint.fillColor);
   setNumberPair("fill-metallic", "fill-metallic-number", paint.fillMetallic);
   setNumberPair("fill-roughness", "fill-roughness-number", paint.fillRoughness);
+
+  const flight = objectValue(snapshot.settings.flight);
+  setValue("flight-toggle-hotkey", safeText(flight.toggleHotkey, 3) || "F5");
 
   const app = snapshot.settings.app;
   applyThemeColor(app.themeColor);
@@ -1529,6 +1632,7 @@ function diffSnapshots(before, after) {
     "paint.fillColor",
     "paint.fillMetallic",
     "paint.fillRoughness",
+    "flight.toggleHotkey",
     "app.alwaysOnTop",
     "app.opacity",
     "app.themeColor",
@@ -1747,6 +1851,27 @@ async function runPaintAction(command) {
   }
 }
 
+async function runTrueFlightAction() {
+  if (trueFlightCommandPending) {
+    return;
+  }
+
+  const toggle = byId("true-flight-toggle");
+  const enabled = toggle.dataset.enabled !== "true";
+  trueFlightCommandPending = true;
+  render();
+  try {
+    const result = await send("setTrueFlight", { enabled });
+    showCommandResult(result);
+  } catch (error) {
+    showError(error?.message || String(error));
+  } finally {
+    trueFlightCommandPending = false;
+    render();
+    refresh().catch(error => showError(error?.message || String(error)));
+  }
+}
+
 async function runPaintStudioCommand(command, payload = {}) {
   if (paintStudioCommandPending.length > 0) {
     return false;
@@ -1855,6 +1980,7 @@ document.addEventListener("DOMContentLoaded", () => {
   byId("paint-stop").addEventListener("click", () => runPaintAction("stop"));
   byId("paint-studio-preview").addEventListener("click", () => runPaintAction("preview"));
   byId("paint-studio-restore").addEventListener("click", () => runPaintAction("unpreview"));
+  byId("true-flight-toggle").addEventListener("click", runTrueFlightAction);
   byId("paint-preset-save").addEventListener("click", savePaintPreset);
   byId("paint-preset-apply").addEventListener("click", applyPaintPreset);
   byId("paint-preset-delete").addEventListener("click", deletePaintPreset);

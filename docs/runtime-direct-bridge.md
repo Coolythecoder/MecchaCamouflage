@@ -139,6 +139,53 @@ modules never connect to this TCP bridge directly; their SDK permissions are
 relayed through the controller's fixed allowlists for paint and process-memory
 commands.
 
+True Flight uses three authenticated controller-only commands:
+
+- `{"type":"true_flight_set","enabled":true|false}`
+- `{"type":"true_flight_status"}`
+- `{"type":"true_flight_heartbeat"}`
+
+Enabling resolves the exact local pawn and its extended Mover component on the
+game thread, snapshots the current movement-mode name, and validates the cooked
+`OnProduceInputInBlueprint` and `MyClimbingInputBatch` layouts. It also requires
+the live Mover liaison to expose the supported Network Physics component and
+validates that component's replicated proxy and RPC schemas before flight can
+be enabled. The hook samples camera-relative keys before the Blueprint
+executes, then writes `Flying` only to the returned
+`FCharacterDefaultInputs.SuggestedMovementMode` after the Blueprint has built
+its output collection. It does not teleport the pawn, disable collision,
+invoke the game's no-op `SetMovementMode(Server)` graph, or invent a speed
+control.
+
+The managed host renews a native dead-man lease while flight is enabled. A
+disable command, stale heartbeat, bridge loss, pawn/world replacement, or
+shutdown zeros movement and submits the snapshotted mode through the same Mover
+input path until restoration is confirmed. Replies always contain a strict
+`metadata.enabled` boolean plus restoration, schema, route, mode, position,
+network-role, and correlated pawn-observer telemetry. Network evidence is kept
+separate: `network_backend_ready`, `network_transport_observed`, and
+`server_reply_observed` describe progressively stronger observations. A remote
+acceptance additionally requires exact reflected UE 5.6 schemas for
+`FNetworkPhysicsMoverInputs`, `FNetworkPhysicsMoverState`, and their
+`TDataRewindHistory` containers. The bridge records only the newest outbound
+history entry when that entry itself carries `Flying`, then requires a
+server-authored replicated state whose newest entry carries `Flying` at a
+strictly later server frame. The confirmation is withdrawn on a newer mismatch
+or when its bounded freshness lease expires. Only that causal proof emits
+`server_acceptance:"remote_server_mode_confirmed"`, `server_accepted:true`, and
+`online_verified:true`. A generic rep-notify, a corrected input, an older ring
+entry, a malformed history, or a mode mismatch remains unconfirmed.
+`network_session_detected` is reported separately so standalone authority is
+never mislabeled as remote-server acceptance.
+The primary observer roster is the reflected replicated
+`AGameStateBase.PlayerArray`; its schema-valid flag is emitted separately from
+the bounded global-object diagnostic fallback. That telemetry is evidence for a
+two-peer visibility test; server acceptance alone does not prove that another
+client rendered the source pawn or its movement.
+On a locally authoritative pawn the runtime may report
+`server_acceptance:"local_authority_mode_confirmed"`; that confirms the local
+authority's mode, not acceptance by a remote server or visibility to peers.
+
 The client accepts a reply only when PID, GUID, token-associated endpoint, and
 expected build hash match its `BridgeInstance`. It does not read `.port`
 sidecars or probe another bridge for compatibility. The `.progress.path` and

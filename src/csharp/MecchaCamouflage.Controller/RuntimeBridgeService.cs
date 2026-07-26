@@ -31,6 +31,15 @@ public sealed record ResearchBridgeOptions(string EventWatchOutputPath);
 /// <summary>Non-secret identity exported to research artifacts for correlation with event-watch output.</summary>
 public sealed record ResearchBridgeIdentity(int ProcessId, Guid InstanceId, string BridgeHash, string BridgePath);
 
+/// <summary>
+/// Evidence attached to an invalidated bridge identity. Restoration confirmation is only set
+/// after strict native status and authenticated teardown; target exit is tracked separately so
+/// callers do not mistake process termination for a native restoration acknowledgement.
+/// </summary>
+public readonly record struct BridgeInvalidationInfo(
+    bool TrueFlightRestorationConfirmed = false,
+    bool PreviousTargetExited = false);
+
 /// <summary>Creates the pre-injection, local-only sidecar used by the native event watcher.</summary>
 public static class ResearchBridgeArtifacts
 {
@@ -69,6 +78,7 @@ public sealed class RuntimeBridgeService
     private readonly AppPaths paths;
     private readonly RuntimeLog log;
     private readonly object bridgeStateGate = new();
+    private readonly SemaphoreSlim bridgeMutationGate = new(1, 1);
     private BridgeInstance? activeInstance;
     private string waitingForProcessName = "";
     private string lastBridgeReadyLogKey = "";
@@ -80,6 +90,12 @@ public sealed class RuntimeBridgeService
         this.paths = paths;
         this.log = log;
     }
+
+    /// <summary>
+    /// Raised whenever the exact authenticated bridge that owned runtime state is disconnected,
+    /// shut down, or replaced. Handlers must be non-blocking.
+    /// </summary>
+    public event Action<BridgeInvalidationInfo>? BridgeInvalidated;
 
     public string BridgePath
     {
@@ -155,6 +171,72 @@ public sealed class RuntimeBridgeService
     public Task<BridgeReply> SendPaintAsync(string payload, CancellationToken cancellationToken = default) =>
         RequestActiveAsync(client => client.RequestAsync(payload, cancellationToken));
 
+    public Task<BridgeReply> SetTrueFlightAsync(
+        bool enabled,
+        CancellationToken cancellationToken = default) =>
+        RequestCurrentActiveUnderMutationAsync(
+            client => client.SetTrueFlightAsync(enabled, cancellationToken),
+            cancellationToken);
+
+    public Task<BridgeReply> GetTrueFlightStatusAsync(CancellationToken cancellationToken = default) =>
+        RequestCurrentActiveUnderMutationAsync(
+            client => client.GetTrueFlightStatusAsync(cancellationToken),
+            cancellationToken);
+
+    public Task<BridgeReply> SendTrueFlightHeartbeatAsync(CancellationToken cancellationToken = default) =>
+        RequestCurrentActiveUnderMutationAsync(
+            client => client.SendTrueFlightHeartbeatAsync(cancellationToken),
+            cancellationToken);
+
+    public bool IsReplyFromActiveBridge(BridgeReply reply)
+    {
+        if (!reply.Ok || reply.ProcessId is null || reply.InstanceId is null ||
+            string.IsNullOrWhiteSpace(reply.BridgeHash) || reply.ProtocolVersion is null)
+        {
+            return false;
+        }
+
+        lock (bridgeStateGate)
+        {
+            var instance = activeInstance;
+            return instance is not null &&
+                   reply.ProcessId == instance.Target.ProcessId &&
+                   reply.InstanceId == instance.InstanceId &&
+                   string.Equals(reply.BridgeHash, instance.ExpectedBridgeHash, StringComparison.OrdinalIgnoreCase) &&
+                   reply.ProtocolVersion == BridgeProtocolV1.Version;
+        }
+    }
+
+    /// <summary>
+    /// Applies state derived from a reply while the exact active-instance identity is locked.
+    /// A replacement can only proceed after <paramref name="accept"/> returns and will then raise
+    /// <see cref="BridgeInvalidated"/>, so an old reply cannot win a replacement race.
+    /// </summary>
+    public bool AcceptReplyFromActiveBridge(BridgeReply reply, Action accept)
+    {
+        ArgumentNullException.ThrowIfNull(accept);
+        if (!reply.Ok || reply.ProcessId is null || reply.InstanceId is null ||
+            string.IsNullOrWhiteSpace(reply.BridgeHash) || reply.ProtocolVersion is null)
+        {
+            return false;
+        }
+
+        lock (bridgeStateGate)
+        {
+            var instance = activeInstance;
+            if (instance is null ||
+                reply.ProcessId != instance.Target.ProcessId ||
+                reply.InstanceId != instance.InstanceId ||
+                !string.Equals(reply.BridgeHash, instance.ExpectedBridgeHash, StringComparison.OrdinalIgnoreCase) ||
+                reply.ProtocolVersion != BridgeProtocolV1.Version)
+            {
+                return false;
+            }
+            accept();
+            return true;
+        }
+    }
+
     /// <summary>
     /// Relays one typed process-memory operation to the already authenticated bridge
     /// in the exact selected game process. Callers cannot choose another PID.
@@ -201,19 +283,59 @@ public sealed class RuntimeBridgeService
 
     public async Task<BridgeReply> ShutdownAsync(CancellationToken cancellationToken = default)
     {
-        var result = await RequestActiveWithInstanceAsync(client => client.ShutdownAsync(cancellationToken));
-        if (result.Reply.Ok && result.Reply.Success)
+        await bridgeMutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            lock (bridgeStateGate)
+            var result = await RequestActiveWithInstanceAsync(
+                client => client.ShutdownAsync(cancellationToken)).ConfigureAwait(false);
+            var reply = result.Reply;
+            if (reply.Ok)
             {
-                if (ReferenceEquals(activeInstance, result.Instance))
+                var hasRestorationStatus = TrueFlightProtocol.TryReadShutdownRestoration(
+                    reply,
+                    out var trueFlightRestored,
+                    out var restorationError);
+                if (hasRestorationStatus)
+                    reply = reply with { TrueFlightRestored = trueFlightRestored };
+                if (reply.Success && (!hasRestorationStatus || !trueFlightRestored))
                 {
-                    bridgeConnected = false;
-                    activeInstance = null;
+                    reply = reply with
+                    {
+                        Success = false,
+                        Stage = "shutdown_restore_unconfirmed",
+                        Message = hasRestorationStatus
+                            ? "Native shutdown did not confirm True Flight restoration."
+                            : restorationError
+                    };
                 }
             }
+            var invalidated = false;
+            // Once the exact bridge has authenticated a shutdown response, native teardown has
+            // stopped that listener even when it truthfully reports an incomplete restoration.
+            // Preserve the failure result, but never leave the stopped endpoint published.
+            if (reply.Ok)
+            {
+                lock (bridgeStateGate)
+                {
+                    if (ReferenceEquals(activeInstance, result.Instance))
+                    {
+                        bridgeConnected = false;
+                        activeInstance = null;
+                        invalidated = true;
+                    }
+                }
+            }
+            if (invalidated)
+            {
+                NotifyBridgeInvalidated(new BridgeInvalidationInfo(
+                    TrueFlightRestorationConfirmed: reply.TrueFlightRestored == true));
+            }
+            return reply;
         }
-        return result.Reply;
+        finally
+        {
+            bridgeMutationGate.Release();
+        }
     }
 
     public async Task<bool> EnsureReadyAsync(string processName, CancellationToken cancellationToken = default)
@@ -316,7 +438,8 @@ public sealed class RuntimeBridgeService
         var matchingInstance = MatchingActiveInstance(target);
         if (matchingInstance is not null)
         {
-            var ping = await PingAsync(cancellationToken, BridgeProbeTimeout);
+            var ping = await new BridgeClient(matchingInstance.Endpoint, matchingInstance.Target.ProcessId)
+                .PingAsync(cancellationToken, BridgeProbeTimeout).ConfigureAwait(false);
             if (IsBridgeReadyForInstance(ping, matchingInstance))
             {
                 bridgeReadyTimeoutLogged = false;
@@ -329,13 +452,38 @@ public sealed class RuntimeBridgeService
         return await InjectDirectInstanceAsync(target, null, cancellationToken);
     }
 
-    private Task<bool> InjectDirectInstanceAsync(
+    private async Task<bool> InjectDirectInstanceAsync(
         TargetProcessIdentity target,
         ResearchBridgeOptions? researchOptions,
-        CancellationToken cancellationToken) =>
-        // Mutex ownership is thread-affine. Keep the complete critical section on one worker
-        // thread so asynchronous injector/network continuations cannot release it elsewhere.
-        Task.Run(() => InjectDirectInstanceOnMutexThread(target, researchOptions, cancellationToken), CancellationToken.None);
+        CancellationToken cancellationToken)
+    {
+        await bridgeMutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (researchOptions is null)
+            {
+                var current = MatchingActiveInstance(target);
+                if (current is not null)
+                {
+                    var ping = await new BridgeClient(current.Endpoint, current.Target.ProcessId)
+                        .PingAsync(cancellationToken, BridgeProbeTimeout).ConfigureAwait(false);
+                    if (IsBridgeReadyForInstance(ping, current))
+                        return RestoreConnectedState(current);
+                }
+            }
+
+            // Mutex ownership is thread-affine. Keep the complete critical section on one worker
+            // thread so asynchronous injector/network continuations cannot release it elsewhere.
+            return await Task.Run(
+                () => InjectDirectInstanceOnMutexThread(target, researchOptions, cancellationToken),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            bridgeMutationGate.Release();
+        }
+    }
 
     private bool InjectDirectInstanceOnMutexThread(
         TargetProcessIdentity target,
@@ -375,6 +523,23 @@ public sealed class RuntimeBridgeService
                 return false;
             }
 
+            BridgeInstance? replacedInstance;
+            lock (bridgeStateGate)
+                replacedInstance = activeInstance;
+            var cleanupOutcome = PreparePreviousBridgeForReplacement(
+                replacedInstance,
+                cancellationToken);
+            if (cleanupOutcome == BridgeReplacementCleanupOutcome.Blocked)
+            {
+                DiagnosticsState.SetLastCode(
+                    "MC-RT-146",
+                    "old bridge restoration and authenticated teardown were not confirmed");
+                DiagnosticsState.SetBridgeInjection($"direct bridge replacement blocked pid={target.ProcessId}");
+                return false;
+            }
+            if (replacedInstance is not null)
+                UnpublishPreviousBridgeAfterCleanup(replacedInstance, cleanupOutcome);
+
             LogTargetProcess(target);
             DiagnosticsState.SetBridgeInjection($"direct-injecting pid={target.ProcessId} instance={instance.InstanceId:N}");
             var invocation = InvokeDirectInjectorAsync(instance, cancellationToken).GetAwaiter().GetResult();
@@ -401,11 +566,21 @@ public sealed class RuntimeBridgeService
             }
 
             instance.SetPort(invocation.Result.BoundPort!.Value);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                TryShutdownUnpublishedBridge(instance);
+                DiagnosticsState.SetBridgeInjection($"direct bridge publish canceled pid={target.ProcessId}");
+                return false;
+            }
+            var invalidated = false;
             lock (bridgeStateGate)
             {
+                invalidated = activeInstance is not null && !ReferenceEquals(activeInstance, instance);
                 activeInstance = instance;
                 bridgeConnected = false;
             }
+            if (invalidated)
+                NotifyBridgeInvalidated();
             var ping = PingAsync(cancellationToken, TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
             if (IsBridgeReadyForInstance(ping, instance))
             {
@@ -529,6 +704,46 @@ public sealed class RuntimeBridgeService
     private async Task<BridgeReply> RequestActiveAsync(Func<BridgeClient, Task<BridgeReply>> request) =>
         (await RequestActiveWithInstanceAsync(request)).Reply;
 
+    private async Task<BridgeReply> RequestCurrentActiveUnderMutationAsync(
+        Func<BridgeClient, Task<BridgeReply>> request,
+        CancellationToken cancellationToken)
+    {
+        await bridgeMutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RequestCurrentActiveAsync(request).ConfigureAwait(false);
+        }
+        finally
+        {
+            bridgeMutationGate.Release();
+        }
+    }
+
+    private async Task<BridgeReply> RequestCurrentActiveAsync(
+        Func<BridgeClient, Task<BridgeReply>> request)
+    {
+        var result = await RequestActiveWithInstanceAsync(request);
+        if (result.Instance is null || !result.Reply.Ok)
+            return result.Reply;
+
+        lock (bridgeStateGate)
+        {
+            if (ReferenceEquals(activeInstance, result.Instance))
+                return result.Reply;
+        }
+
+        return new BridgeReply(
+            false,
+            false,
+            "stale_bridge",
+            "The bridge changed before the True Flight response was accepted.",
+            result.Reply.Raw,
+            result.Reply.ProcessId,
+            result.Reply.InstanceId,
+            result.Reply.BridgeHash,
+            result.Reply.ProtocolVersion);
+    }
+
     private async Task<ActiveBridgeRequest> RequestActiveWithInstanceAsync(Func<BridgeClient, Task<BridgeReply>> request)
     {
         BridgeInstance? instance;
@@ -537,12 +752,266 @@ public sealed class RuntimeBridgeService
         if (instance?.Port is not int)
             return new ActiveBridgeRequest(instance, new BridgeReply(false, false, "not_connected", "Bridge is not connected.", ""));
         var reply = await request(new BridgeClient(instance.Endpoint, instance.Target.ProcessId));
+        var invalidated = false;
         lock (bridgeStateGate)
         {
             if (ReferenceEquals(activeInstance, instance))
-                bridgeConnected = IsBridgeReadyForInstance(reply, instance) || (reply.Ok && reply.InstanceId == instance.InstanceId);
+            {
+                var nextConnected = IsBridgeReadyForInstance(reply, instance) ||
+                    (reply.Ok && reply.InstanceId == instance.InstanceId);
+                invalidated = bridgeConnected && !nextConnected;
+                bridgeConnected = nextConnected;
+            }
         }
+        if (invalidated)
+            NotifyBridgeInvalidated();
         return new ActiveBridgeRequest(instance, reply);
+    }
+
+    private enum BridgeReplacementCleanupOutcome
+    {
+        NotRequired,
+        Blocked,
+        RestorationAndTeardownConfirmed,
+        PreviousProcessExited
+    }
+
+    private enum ExactTargetLiveness
+    {
+        Live,
+        NoLongerLive,
+        Unverifiable
+    }
+
+    private BridgeReplacementCleanupOutcome PreparePreviousBridgeForReplacement(
+        BridgeInstance? previous,
+        CancellationToken cancellationToken)
+    {
+        if (previous is null)
+            return BridgeReplacementCleanupOutcome.NotRequired;
+
+        var liveness = GetExactTargetLiveness(previous.Target);
+        if (liveness == ExactTargetLiveness.NoLongerLive)
+        {
+            log.Info(
+                $"Bridge: previous target pid={previous.Target.ProcessId} no longer matches its captured process identity; " +
+                "the stale bridge can be unpublished without contacting its dead endpoint.");
+            return BridgeReplacementCleanupOutcome.PreviousProcessExited;
+        }
+        if (previous.Port is not int)
+        {
+            log.Warn(
+                $"Bridge: previous target pid={previous.Target.ProcessId} is still live or unverifiable, " +
+                "but its authenticated endpoint is unavailable; replacement remains blocked.");
+            return BridgeReplacementCleanupOutcome.Blocked;
+        }
+        if (liveness == ExactTargetLiveness.Unverifiable)
+        {
+            log.Warn(
+                $"Bridge: previous target pid={previous.Target.ProcessId} could not be reverified; " +
+                "authenticated restoration and teardown are still required before replacement.");
+        }
+
+        try
+        {
+            // Direct injection runs on its dedicated mutex worker, never the UI thread. Restore
+            // flight and tear down every old owned hook before loading the replacement DLL.
+            var client = new BridgeClient(previous.Endpoint, previous.Target.ProcessId);
+            var reply = client
+                .SetTrueFlightAsync(false, cancellationToken, TimeSpan.FromSeconds(3))
+                .GetAwaiter()
+                .GetResult();
+            if (!TrueFlightProtocol.TryReadStatus(reply, out var status, out var error))
+            {
+                return BlockReplacementUnlessPreviousExited(
+                    previous,
+                    "True Flight: old bridge restoration was not confirmed before replacement: " + error);
+            }
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+            while (!status.IsRestored && status.Restoring && DateTimeOffset.UtcNow < deadline)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Thread.Sleep(50);
+                reply = client
+                    .GetTrueFlightStatusAsync(cancellationToken, TimeSpan.FromSeconds(1))
+                    .GetAwaiter()
+                    .GetResult();
+                if (!TrueFlightProtocol.TryReadStatus(reply, out status, out error))
+                {
+                    return BlockReplacementUnlessPreviousExited(
+                        previous,
+                        "True Flight: old bridge restoration status was not confirmed before replacement: " + error);
+                }
+            }
+            if (!status.IsRestored)
+            {
+                return BlockReplacementUnlessPreviousExited(
+                    previous,
+                    "True Flight: old bridge did not confirm restoration before replacement.");
+            }
+            reply = client
+                .ShutdownAsync(cancellationToken, TimeSpan.FromSeconds(15))
+                .GetAwaiter()
+                .GetResult();
+            if (!TrueFlightProtocol.TryReadShutdownRestored(reply, out _, out error))
+            {
+                return BlockReplacementUnlessPreviousExited(
+                    previous,
+                    "Bridge: old instance teardown was not confirmed before replacement: " + error);
+            }
+            return BridgeReplacementCleanupOutcome.RestorationAndTeardownConfirmed;
+        }
+        catch (OperationCanceledException)
+        {
+            log.Warn("Bridge: old instance restoration or teardown was canceled before replacement.");
+            return BridgeReplacementCleanupOutcome.Blocked;
+        }
+        catch (Exception ex)
+        {
+            return BlockReplacementUnlessPreviousExited(
+                previous,
+                "Bridge: old instance restoration or teardown failed before replacement: " + ex.Message);
+        }
+    }
+
+    private BridgeReplacementCleanupOutcome BlockReplacementUnlessPreviousExited(
+        BridgeInstance previous,
+        string failure)
+    {
+        if (GetExactTargetLiveness(previous.Target) == ExactTargetLiveness.NoLongerLive)
+        {
+            log.Info(
+                $"Bridge: previous target pid={previous.Target.ProcessId} exited during cleanup; " +
+                "the stale bridge can be unpublished without endpoint confirmation.");
+            return BridgeReplacementCleanupOutcome.PreviousProcessExited;
+        }
+        log.Warn(failure);
+        return BridgeReplacementCleanupOutcome.Blocked;
+    }
+
+    private static ExactTargetLiveness GetExactTargetLiveness(TargetProcessIdentity target)
+    {
+        Process process;
+        try
+        {
+            process = Process.GetProcessById(target.ProcessId);
+        }
+        catch (ArgumentException)
+        {
+            return ExactTargetLiveness.NoLongerLive;
+        }
+        catch (Exception ex) when (
+            ex is InvalidOperationException or Win32Exception or UnauthorizedAccessException or
+                NotSupportedException)
+        {
+            return ExactTargetLiveness.Unverifiable;
+        }
+
+        using (process)
+        {
+            try
+            {
+                if (process.HasExited)
+                    return ExactTargetLiveness.NoLongerLive;
+                var creationTime = process.StartTime.ToUniversalTime().ToFileTimeUtc();
+                if (creationTime != target.CreationTimeUtcFileTime)
+                    return ExactTargetLiveness.NoLongerLive;
+            }
+            catch (InvalidOperationException)
+            {
+                try
+                {
+                    return process.HasExited
+                        ? ExactTargetLiveness.NoLongerLive
+                        : ExactTargetLiveness.Unverifiable;
+                }
+                catch (Exception)
+                {
+                    return ExactTargetLiveness.Unverifiable;
+                }
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException or Win32Exception or UnauthorizedAccessException or
+                    NotSupportedException)
+            {
+                return ExactTargetLiveness.Unverifiable;
+            }
+
+            try
+            {
+                var executablePath = process.MainModule?.FileName;
+                if (string.IsNullOrWhiteSpace(executablePath))
+                    return ExactTargetLiveness.Unverifiable;
+                executablePath = Path.GetFullPath(executablePath);
+                return string.Equals(
+                    executablePath,
+                    target.ExecutablePath,
+                    StringComparison.OrdinalIgnoreCase)
+                    ? ExactTargetLiveness.Live
+                    : ExactTargetLiveness.Unverifiable;
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException or Win32Exception or UnauthorizedAccessException or
+                    NotSupportedException or IOException)
+            {
+                return ExactTargetLiveness.Unverifiable;
+            }
+        }
+    }
+
+    private void UnpublishPreviousBridgeAfterCleanup(
+        BridgeInstance instance,
+        BridgeReplacementCleanupOutcome cleanupOutcome)
+    {
+        if (cleanupOutcome is BridgeReplacementCleanupOutcome.Blocked or
+            BridgeReplacementCleanupOutcome.NotRequired)
+        {
+            return;
+        }
+        var invalidation = cleanupOutcome switch
+        {
+            BridgeReplacementCleanupOutcome.RestorationAndTeardownConfirmed =>
+                new BridgeInvalidationInfo(TrueFlightRestorationConfirmed: true),
+            BridgeReplacementCleanupOutcome.PreviousProcessExited =>
+                new BridgeInvalidationInfo(PreviousTargetExited: true),
+            _ => default
+        };
+        UnpublishTornDownBridge(instance, invalidation);
+    }
+
+    private void UnpublishTornDownBridge(
+        BridgeInstance instance,
+        BridgeInvalidationInfo invalidation)
+    {
+        var invalidated = false;
+        lock (bridgeStateGate)
+        {
+            if (ReferenceEquals(activeInstance, instance))
+            {
+                activeInstance = null;
+                bridgeConnected = false;
+                invalidated = true;
+            }
+        }
+        if (invalidated)
+            NotifyBridgeInvalidated(invalidation);
+    }
+
+    private void TryShutdownUnpublishedBridge(BridgeInstance instance)
+    {
+        if (instance.Port is not int)
+            return;
+        try
+        {
+            _ = new BridgeClient(instance.Endpoint, instance.Target.ProcessId)
+                .ShutdownAsync(CancellationToken.None, TimeSpan.FromSeconds(2))
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (Exception ex)
+        {
+            log.Warn("Bridge: unpublished replacement shutdown failed: " + ex.Message);
+        }
     }
 
     private static string ResearchProbePayload(
@@ -637,17 +1106,41 @@ public sealed class RuntimeBridgeService
 
     private void MarkDisconnectedIfCurrent(BridgeInstance instance)
     {
+        var invalidated = false;
         lock (bridgeStateGate)
         {
             if (ReferenceEquals(activeInstance, instance))
+            {
                 bridgeConnected = false;
+                invalidated = true;
+            }
         }
+        if (invalidated)
+            NotifyBridgeInvalidated();
     }
 
     private void MarkDisconnected()
     {
+        var invalidated = false;
         lock (bridgeStateGate)
+        {
+            invalidated = activeInstance is not null;
             bridgeConnected = false;
+        }
+        if (invalidated)
+            NotifyBridgeInvalidated();
+    }
+
+    private void NotifyBridgeInvalidated(BridgeInvalidationInfo invalidation = default)
+    {
+        try
+        {
+            BridgeInvalidated?.Invoke(invalidation);
+        }
+        catch (Exception ex)
+        {
+            log.Warn("Bridge invalidation handler failed: " + ex.Message);
+        }
     }
 
     private bool RestoreConnectedState(BridgeInstance instance)

@@ -10,6 +10,14 @@ public sealed class HostSession : IDisposable
     private const int DefaultPackedPacingMs = 50;
     private const int NativeCancelAdmissionRetryAttempts = 40;
     private static readonly TimeSpan NativeCancelAdmissionRetryDelay = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan TrueFlightHeartbeatInterval = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan TrueFlightStatusInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan TrueFlightRestoreTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan TrueFlightServerAcceptanceTimeout = TimeSpan.FromSeconds(3);
+    // This outer budget covers the managed disable/restore phase before the
+    // native shutdown request, not just native teardown. The bridge client can
+    // spend 15s waiting for shutdown after several seconds of restore polling.
+    public static TimeSpan ShutdownCleanupTimeout { get; } = TimeSpan.FromSeconds(30);
 
     private static readonly string[] ResetKeys =
     [
@@ -34,7 +42,8 @@ public sealed class HostSession : IDisposable
         "app.startHotkey",
         "app.previewHotkey",
         "app.unpreviewHotkey",
-        "app.stopHotkey"
+        "app.stopHotkey",
+        "flight.toggleHotkey"
     ];
 
     private enum PaintCancelState
@@ -59,6 +68,7 @@ public sealed class HostSession : IDisposable
         Modules = ModuleSourceCatalog;
         Log = new RuntimeLog(Paths);
         Runtime = new RuntimeBridgeService(Paths, Log);
+        Runtime.BridgeInvalidated += HandleTrueFlightBridgeInvalidated;
     }
 
     public LocalizationCatalog Localization { get; } = LocalizationCatalog.Load();
@@ -72,6 +82,22 @@ public sealed class HostSession : IDisposable
     public RuntimeBridgeService Runtime { get; }
     public AppSettings Settings { get; private set; }
     public bool PaintRunning { get; private set; }
+    public bool TrueFlightEnabled
+    {
+        get
+        {
+            lock (trueFlightStateGate)
+                return trueFlightStatus.Enabled;
+        }
+    }
+    public TrueFlightNativeStatus TrueFlightStatus
+    {
+        get
+        {
+            lock (trueFlightStateGate)
+                return trueFlightStatus;
+        }
+    }
     public string ModuleHostGeneration
     {
         get
@@ -99,15 +125,27 @@ public sealed class HostSession : IDisposable
     private readonly object replayPassLogGate = new();
     private readonly HashSet<string> loggedReplayPasses = new(StringComparer.Ordinal);
     private readonly object paintStudioGate = new();
+    private readonly object trueFlightStateGate = new();
+    private readonly SemaphoreSlim trueFlightCommandGate = new(1, 1);
     private readonly object moduleDataGate = new();
     private readonly SemaphoreSlim moduleDataOperationSlots = new(8, 8);
     private readonly SemaphoreSlim moduleProcessMemoryOperation = new(1, 1);
+    private readonly CancellationTokenSource lifecycleCancellation = new();
     private readonly object moduleDataModuleSlotsGate = new();
     private readonly Dictionary<string, SemaphoreSlim> moduleDataModuleSlots =
         new(ModuleSdkV1.IdComparer);
     private int disposed;
+    private int closeAdmission;
     private IReadOnlyList<PaintPreset> paintPresets;
     private PaintSettings? paintSettingsUndo;
+    private TrueFlightNativeStatus trueFlightStatus = TrueFlightNativeStatus.Unknown;
+    private bool trueFlightRequestedEnabled;
+    private bool trueFlightRestorationRequired;
+    private string trueFlightMessage = "True Flight is inactive.";
+    private CancellationTokenSource? trueFlightHeartbeatCancellation;
+    private Task? trueFlightHeartbeatTask;
+    private long trueFlightHeartbeatGeneration;
+    private DateTimeOffset nextTrueFlightStatusRefresh = DateTimeOffset.MinValue;
     private PaintCoverageSnapshot paintCoverage = new(
         Available: false,
         CoveragePercent: 0.0,
@@ -122,6 +160,22 @@ public sealed class HostSession : IDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
             return;
+
+        BeginCloseAdmission();
+        try
+        {
+            using var cleanupTimeout = new CancellationTokenSource(ShutdownCleanupTimeout);
+            Task.Run(() => ShutdownBridgeAsync(cleanupTimeout.Token), CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Dispose cleanup did not complete: " + ex.Message);
+        }
+        Runtime.BridgeInvalidated -= HandleTrueFlightBridgeInvalidated;
+        StopTrueFlightHeartbeat();
+        SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, "True Flight is inactive.");
 
         // Setting disposed closes new admission immediately. An operation which
         // already passed authorization owns this gate until it has received and
@@ -152,8 +206,17 @@ public sealed class HostSession : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    public void BeginCloseAdmission()
+    {
+        if (Interlocked.Exchange(ref closeAdmission, 1) != 0)
+            return;
+        lifecycleCancellation.Cancel();
+        StopTrueFlightHeartbeat();
+    }
+
     public async Task<UiSnapshot> GetSnapshotAsync(CancellationToken cancellationToken = default)
     {
+        var flightWasActive = IsTrueFlightActiveOrRequested();
         using var process = Runtime.FindGameProcess(Settings.GameProcessName);
         var ping = await Runtime.PingAsync(cancellationToken, RuntimeBridgeService.BridgeProbeTimeout);
         var progress = ReadCurrentProgressSnapshot(liveOnly: true);
@@ -163,6 +226,17 @@ public sealed class HostSession : IDisposable
             ping.Ok &&
             ping.Success &&
             (ping.ProcessId is null || ping.ProcessId == process.Id);
+        if (!bridgeReady && flightWasActive)
+        {
+            _ = await DisableTrueFlightForLifecycleAsync(
+                process is null ? "Game process detached." : "Bridge connection was lost.",
+                cancellationToken);
+        }
+        else if (bridgeReady)
+        {
+            _ = await RefreshTrueFlightStatusAsync(force: false, cancellationToken: cancellationToken);
+            bridgeReady = Runtime.IsConnected;
+        }
         return CreateSnapshot(
             process is null ? "waiting" : "attached",
             bridgeReady ? "connected" : "waiting",
@@ -172,6 +246,12 @@ public sealed class HostSession : IDisposable
 
     public async Task WarmupBridgeAsync(CancellationToken cancellationToken = default)
     {
+        if (IsClosing)
+            return;
+        using var lifecycleToken = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            lifecycleCancellation.Token);
+        cancellationToken = lifecycleToken.Token;
         var now = DateTimeOffset.UtcNow;
         if (now < nextBridgeWarmupAttempt)
             return;
@@ -179,9 +259,13 @@ public sealed class HostSession : IDisposable
             return;
         try
         {
+            if (IsClosing)
+                return;
             using var process = Runtime.FindGameProcess(Settings.GameProcessName);
             if (process is null)
             {
+                if (IsTrueFlightActiveOrRequested())
+                    _ = await DisableTrueFlightForLifecycleAsync("Game process detached.", cancellationToken);
                 _ = await Runtime.EnsureReadyAsync(Settings.GameProcessName, cancellationToken);
                 nextBridgeWarmupAttempt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
                 return;
@@ -351,6 +435,9 @@ public sealed class HostSession : IDisposable
                 next.Paint.FillMetallic = defaults.Paint.FillMetallic;
                 next.Paint.FillRoughness = defaults.Paint.FillRoughness;
                 break;
+            case "flight":
+                next.Flight = defaults.Flight;
+                break;
             case "app":
                 next.GameProcessName = defaults.GameProcessName;
                 next.AlwaysOnTop = defaults.AlwaysOnTop;
@@ -365,6 +452,642 @@ public sealed class HostSession : IDisposable
                 return new HostCommandResult(false, $"Unknown section: {section}");
         }
         return CommitSettings(next, previous);
+    }
+
+    private bool IsClosing =>
+        Volatile.Read(ref closeAdmission) != 0 || Volatile.Read(ref disposed) != 0;
+
+    public Task<HostCommandResult> SetTrueFlightAsync(
+        bool enabled,
+        CancellationToken cancellationToken = default) =>
+        ChangeTrueFlightAsync(enabled, cancellationToken);
+
+    public Task<HostCommandResult> ToggleTrueFlightAsync(
+        CancellationToken cancellationToken = default) =>
+        ChangeTrueFlightAsync(null, cancellationToken);
+
+    private async Task<HostCommandResult> ChangeTrueFlightAsync(
+        bool? requestedEnabled,
+        CancellationToken cancellationToken)
+    {
+        if (IsClosing)
+            return new HostCommandResult(false, "True Flight is unavailable while the app is closing.");
+
+        if (requestedEnabled == false)
+            StopTrueFlightHeartbeat();
+
+        await trueFlightCommandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (IsClosing)
+                return new HostCommandResult(false, "True Flight is unavailable while the app is closing.");
+            var enabled = requestedEnabled ?? !TrueFlightEnabled;
+            if (!enabled)
+                StopTrueFlightHeartbeat();
+            var result = await SendTrueFlightSetUnderGateAsync(
+                enabled,
+                ensureReadyForEnable: enabled,
+                cancellationToken).ConfigureAwait(false);
+            if (enabled && result.Success && TrueFlightEnabled)
+                StartTrueFlightHeartbeat();
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            SetTrueFlightState(
+                TrueFlightNativeStatus.Unknown,
+                false,
+                "True Flight request was canceled; its native lease will expire.");
+            return new HostCommandResult(false, "True Flight request was canceled.");
+        }
+        finally
+        {
+            trueFlightCommandGate.Release();
+        }
+    }
+
+    public async Task<HostCommandResult> RefreshTrueFlightStatusAsync(
+        bool force = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (IsClosing)
+            return new HostCommandResult(false, "True Flight is unavailable while the app is closing.");
+
+        bool requested;
+        TrueFlightNativeStatus status;
+        lock (trueFlightStateGate)
+        {
+            requested = trueFlightRequestedEnabled;
+            status = trueFlightStatus;
+            if (!force && requested && status.Enabled)
+                return new HostCommandResult(true);
+            if (!force && DateTimeOffset.UtcNow < nextTrueFlightStatusRefresh)
+                return new HostCommandResult(true);
+            nextTrueFlightStatusRefresh = DateTimeOffset.UtcNow + TrueFlightStatusInterval;
+        }
+
+        if (!Runtime.IsConnected)
+        {
+            if (requested || status.Enabled || status.Restoring)
+            {
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Unknown,
+                    false,
+                    "Bridge disconnected; the native flight lease is expiring.");
+            }
+            return new HostCommandResult(false, "Bridge is not connected.");
+        }
+
+        if (!await trueFlightCommandGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return new HostCommandResult(true);
+        try
+        {
+            var response = await Runtime.GetTrueFlightStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (!TrueFlightProtocol.TryReadStatus(response, out var nativeStatus, out var error))
+            {
+                var message = string.IsNullOrWhiteSpace(error)
+                    ? "True Flight status came from a stale bridge."
+                    : error;
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, message);
+                await TryBestEffortTrueFlightDisableUnderGateAsync(cancellationToken).ConfigureAwait(false);
+                return new HostCommandResult(false, message);
+            }
+
+            var responseMessage = TrueFlightResponseMessage(response, nativeStatus);
+            lock (trueFlightStateGate)
+                requested = trueFlightRequestedEnabled;
+            if (!Runtime.AcceptReplyFromActiveBridge(
+                    response,
+                    () => SetTrueFlightState(
+                        nativeStatus,
+                        requested && nativeStatus.Enabled,
+                        responseMessage)))
+            {
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Unknown,
+                    false,
+                    "True Flight status came from a stale bridge.");
+                return new HostCommandResult(false, "True Flight status came from a stale bridge.");
+            }
+            if (!nativeStatus.Enabled)
+                StopTrueFlightHeartbeat();
+            if (nativeStatus.Enabled && !requested)
+            {
+                StopTrueFlightHeartbeat();
+                return await SendTrueFlightSetUnderGateAsync(
+                    false,
+                    ensureReadyForEnable: false,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            return new HostCommandResult(true, responseMessage);
+        }
+        finally
+        {
+            trueFlightCommandGate.Release();
+        }
+    }
+
+    private async Task<HostCommandResult> SendTrueFlightSetUnderGateAsync(
+        bool enabled,
+        bool ensureReadyForEnable,
+        CancellationToken cancellationToken)
+    {
+        if (ensureReadyForEnable)
+        {
+            if (IsClosing)
+                return new HostCommandResult(false, "True Flight is unavailable while the app is closing.");
+            using var process = Runtime.FindGameProcess(Settings.GameProcessName);
+            if (process is null)
+            {
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, "Game process not found.");
+                return new HostCommandResult(false, "Game process not found.");
+            }
+            if (!await Runtime.EnsureReadyAsync(process, cancellationToken).ConfigureAwait(false))
+            {
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, "Bridge is not connected.");
+                return new HostCommandResult(false, "Bridge is not connected.");
+            }
+            var baselineResponse = await Runtime.GetTrueFlightStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (!TrueFlightProtocol.TryReadStatus(baselineResponse, out var baselineStatus, out var baselineError))
+            {
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, baselineError);
+                return new HostCommandResult(false, baselineError);
+            }
+            if (!Runtime.AcceptReplyFromActiveBridge(
+                    baselineResponse,
+                    () => SetTrueFlightState(
+                        baselineStatus,
+                        false,
+                        TrueFlightResponseMessage(baselineResponse, baselineStatus))))
+            {
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Unknown,
+                    false,
+                    "True Flight baseline status came from a stale bridge.");
+                return new HostCommandResult(false, "True Flight baseline status came from a stale bridge.");
+            }
+            if (baselineStatus.Restoring || (!baselineStatus.Enabled && !baselineStatus.RestoreConfirmed))
+            {
+                return new HostCommandResult(
+                    false,
+                    "True Flight cannot be enabled until restoration of the previous movement mode is confirmed.");
+            }
+            if (baselineStatus.Enabled)
+            {
+                // A previous native lease may carry evidence from an earlier
+                // network session. Force a confirmed restore before every new
+                // managed enable so acceptance can only belong to this lease.
+                var reset = await SendTrueFlightSetUnderGateAsync(
+                    false,
+                    ensureReadyForEnable: false,
+                    cancellationToken).ConfigureAwait(false);
+                if (!reset.Success)
+                {
+                    return new HostCommandResult(
+                        false,
+                        "True Flight could not clear the previous native lease: " + reset.Message);
+                }
+            }
+        }
+        else if (!Runtime.HasActiveBridgeInstance)
+        {
+            SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, "True Flight is inactive.");
+            return new HostCommandResult(true, "True Flight is already inactive.");
+        }
+
+        if (enabled)
+        {
+            lock (trueFlightStateGate)
+                trueFlightRestorationRequired = true;
+        }
+        var response = await Runtime.SetTrueFlightAsync(enabled, cancellationToken).ConfigureAwait(false);
+        if (!TrueFlightProtocol.TryReadStatus(response, out var nativeStatus, out var error))
+        {
+            var message = string.IsNullOrWhiteSpace(error)
+                ? "True Flight response came from a stale bridge."
+                : error;
+            SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, message);
+            return new HostCommandResult(false, message);
+        }
+        var responseMessage = TrueFlightResponseMessage(response, nativeStatus);
+        if (!Runtime.AcceptReplyFromActiveBridge(
+                response,
+                () => SetTrueFlightState(
+                    nativeStatus,
+                    enabled && nativeStatus.Enabled,
+                    responseMessage)))
+        {
+            SetTrueFlightState(
+                TrueFlightNativeStatus.Unknown,
+                false,
+                "True Flight response came from a stale bridge.");
+            return new HostCommandResult(false, "True Flight response came from a stale bridge.");
+        }
+        if (enabled)
+        {
+            if (nativeStatus.Enabled && !nativeStatus.Restoring &&
+                (!nativeStatus.NetworkSessionDetected || nativeStatus.ServerAccepted))
+            {
+                return new HostCommandResult(true, responseMessage);
+            }
+            if (nativeStatus.Enabled && !nativeStatus.Restoring && nativeStatus.NetworkSessionDetected)
+            {
+                return await WaitForTrueFlightServerAcceptanceUnderGateAsync(
+                    nativeStatus,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            return new HostCommandResult(
+                false,
+                string.IsNullOrWhiteSpace(response.Message)
+                    ? "Native True Flight did not confirm local activation."
+                    : response.Message);
+        }
+        if (nativeStatus.IsRestored)
+            return new HostCommandResult(true, responseMessage);
+        if (nativeStatus.Restoring)
+        {
+            return await WaitForTrueFlightRestoredUnderGateAsync(
+                nativeStatus,
+                cancellationToken).ConfigureAwait(false);
+        }
+        return new HostCommandResult(false, "Native True Flight restoration was not confirmed.");
+    }
+
+    private async Task<HostCommandResult> WaitForTrueFlightServerAcceptanceUnderGateAsync(
+        TrueFlightNativeStatus status,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + TrueFlightServerAcceptanceTimeout;
+        while (status.Enabled && status.NetworkSessionDetected && !status.ServerAccepted &&
+               DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(TrueFlightHeartbeatInterval, cancellationToken).ConfigureAwait(false);
+            var response = await Runtime.SendTrueFlightHeartbeatAsync(cancellationToken).ConfigureAwait(false);
+            if (!TrueFlightProtocol.TryReadStatus(response, out status, out var error))
+            {
+                return await RollBackUnacceptedTrueFlightUnderGateAsync(
+                    string.IsNullOrWhiteSpace(error)
+                        ? "The server did not return a valid True Flight acceptance response."
+                        : "Server acceptance failed: " + error,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            var responseMessage = TrueFlightResponseMessage(response, status);
+            if (!Runtime.AcceptReplyFromActiveBridge(
+                    response,
+                    () => SetTrueFlightState(status, status.Enabled, responseMessage)))
+            {
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Unknown,
+                    false,
+                    "True Flight server acceptance came from a stale bridge.");
+                return new HostCommandResult(
+                    false,
+                    "True Flight server acceptance came from a stale bridge.");
+            }
+        }
+
+        if (status.Enabled && status.NetworkSessionDetected && status.ServerAccepted)
+            return new HostCommandResult(true, TrueFlightResponseMessage(null, status));
+
+        var failure = !status.Enabled || status.Restoring
+            ? "True Flight became inactive before the server confirmed acceptance."
+            : !status.NetworkSessionDetected
+                ? "The network server session ended before True Flight acceptance was confirmed."
+                : "The server did not confirm True Flight acceptance before timeout.";
+        return await RollBackUnacceptedTrueFlightUnderGateAsync(
+            failure,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<HostCommandResult> RollBackUnacceptedTrueFlightUnderGateAsync(
+        string failure,
+        CancellationToken cancellationToken)
+    {
+        var rollback = await SendTrueFlightSetUnderGateAsync(
+            false,
+            ensureReadyForEnable: false,
+            cancellationToken).ConfigureAwait(false);
+        var rollbackStatus = TrueFlightStatus;
+        var suffix = rollback.Success
+            ? " Local flight was disabled and the original movement mode was restored."
+            : " Local flight rollback was requested, but restoration was not confirmed: " + rollback.Message;
+        SetTrueFlightState(rollbackStatus, false, failure + suffix);
+        return new HostCommandResult(
+            false,
+            failure + suffix,
+            rollback.RestorationConfirmed ?? rollbackStatus.IsRestored);
+    }
+
+    private async Task<HostCommandResult> WaitForTrueFlightRestoredUnderGateAsync(
+        TrueFlightNativeStatus status,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + TrueFlightRestoreTimeout;
+        while (!status.IsRestored && status.Restoring && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            var response = await Runtime.GetTrueFlightStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (!TrueFlightProtocol.TryReadStatus(response, out status, out var error))
+            {
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, error);
+                return new HostCommandResult(false, error);
+            }
+            var responseMessage = TrueFlightResponseMessage(response, status);
+            if (!Runtime.AcceptReplyFromActiveBridge(
+                    response,
+                    () => SetTrueFlightState(status, false, responseMessage)))
+            {
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Unknown,
+                    false,
+                    "True Flight restoration status came from a stale bridge.");
+                return new HostCommandResult(false, "True Flight restoration status came from a stale bridge.");
+            }
+        }
+        return status.IsRestored
+            ? new HostCommandResult(true, TrueFlightResponseMessage(null, status))
+            : new HostCommandResult(false, "Native True Flight restoration was not confirmed before timeout.");
+    }
+
+    private async Task<HostCommandResult> DisableTrueFlightForLifecycleAsync(
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        StopTrueFlightHeartbeat();
+        await trueFlightCommandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var result = await SendTrueFlightSetUnderGateAsync(
+                false,
+                ensureReadyForEnable: false,
+                cancellationToken).ConfigureAwait(false);
+            if (!result.Success && !TrueFlightEnabled)
+            {
+                SetTrueFlightState(
+                    TrueFlightStatus,
+                    false,
+                    reason + " Native restoration was not confirmed; the lease will expire.");
+            }
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            SetTrueFlightState(
+                TrueFlightStatus,
+                false,
+                reason + " Native restoration timed out; the lease will expire.");
+            return new HostCommandResult(false, "True Flight restoration timed out.");
+        }
+        finally
+        {
+            trueFlightCommandGate.Release();
+        }
+    }
+
+    private async Task TryBestEffortTrueFlightDisableUnderGateAsync(CancellationToken cancellationToken)
+    {
+        if (!Runtime.HasActiveBridgeInstance)
+            return;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TrueFlightRestoreTimeout);
+            _ = await SendTrueFlightSetUnderGateAsync(
+                false,
+                ensureReadyForEnable: false,
+                timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void StartTrueFlightHeartbeat()
+    {
+        CancellationTokenSource cancellation;
+        long generation;
+        lock (trueFlightStateGate)
+        {
+            if (!trueFlightStatus.Enabled || !trueFlightRequestedEnabled || IsClosing)
+                return;
+            // The worker disposes its CTS only after taking this same lock in
+            // its finally block. Cancel the previous owner while holding the
+            // lock so it cannot dispose between our field read and Cancel().
+            trueFlightHeartbeatCancellation?.Cancel();
+            cancellation = new CancellationTokenSource();
+            trueFlightHeartbeatCancellation = cancellation;
+            generation = ++trueFlightHeartbeatGeneration;
+            trueFlightHeartbeatTask = Task.Run(() => RunTrueFlightHeartbeatAsync(generation, cancellation));
+        }
+    }
+
+    private void StopTrueFlightHeartbeat()
+    {
+        CancellationTokenSource? cancellation;
+        lock (trueFlightStateGate)
+        {
+            cancellation = trueFlightHeartbeatCancellation;
+            trueFlightHeartbeatCancellation = null;
+            ++trueFlightHeartbeatGeneration;
+            // Serialize Cancel with the worker's final lock/dispose handoff.
+            cancellation?.Cancel();
+        }
+    }
+
+    private async Task RunTrueFlightHeartbeatAsync(
+        long generation,
+        CancellationTokenSource cancellation)
+    {
+        DateTimeOffset? serverAcceptanceDeadline = null;
+        try
+        {
+            using var timer = new PeriodicTimer(TrueFlightHeartbeatInterval);
+            while (await timer.WaitForNextTickAsync(cancellation.Token).ConfigureAwait(false))
+            {
+                await trueFlightCommandGate.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                try
+                {
+                    lock (trueFlightStateGate)
+                    {
+                        if (generation != trueFlightHeartbeatGeneration ||
+                            !trueFlightRequestedEnabled ||
+                            !trueFlightStatus.Enabled ||
+                            IsClosing)
+                        {
+                            return;
+                        }
+                    }
+
+                    var response = await Runtime.SendTrueFlightHeartbeatAsync(cancellation.Token).ConfigureAwait(false);
+                    if (cancellation.IsCancellationRequested)
+                        return;
+                    if (TrueFlightProtocol.TryReadStatus(response, out var nativeStatus, out var error) &&
+                        Runtime.AcceptReplyFromActiveBridge(
+                            response,
+                            () => SetTrueFlightState(
+                                nativeStatus,
+                                nativeStatus.Enabled,
+                                TrueFlightResponseMessage(response, nativeStatus))) &&
+                        nativeStatus.Enabled &&
+                        !nativeStatus.Restoring)
+                    {
+                        if (nativeStatus.NetworkSessionDetected && !nativeStatus.ServerAccepted)
+                        {
+                            serverAcceptanceDeadline ??=
+                                DateTimeOffset.UtcNow + TrueFlightServerAcceptanceTimeout;
+                            if (DateTimeOffset.UtcNow >= serverAcceptanceDeadline.Value)
+                            {
+                                _ = await RollBackUnacceptedTrueFlightUnderGateAsync(
+                                    "The server did not confirm True Flight acceptance before timeout.",
+                                    CancellationToken.None).ConfigureAwait(false);
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            // A disconnected session has no online claim. A
+                            // later reconnect starts a fresh bounded admission.
+                            serverAcceptanceDeadline = null;
+                        }
+                        continue;
+                    }
+
+                    var failure = string.IsNullOrWhiteSpace(error)
+                        ? "True Flight heartbeat was not confirmed."
+                        : error;
+                    SetTrueFlightState(
+                        TrueFlightNativeStatus.Unknown,
+                        false,
+                        failure + " Native restoration is being requested.");
+                    await TryBestEffortTrueFlightDisableUnderGateAsync(CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
+                finally
+                {
+                    trueFlightCommandGate.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            lock (trueFlightStateGate)
+            {
+                if (ReferenceEquals(trueFlightHeartbeatCancellation, cancellation))
+                {
+                    trueFlightHeartbeatCancellation = null;
+                    trueFlightHeartbeatTask = null;
+                }
+            }
+            cancellation.Dispose();
+        }
+    }
+
+    private void HandleTrueFlightBridgeInvalidated(BridgeInvalidationInfo invalidation)
+    {
+        StopTrueFlightHeartbeat();
+        if (invalidation.TrueFlightRestorationConfirmed)
+        {
+            SetTrueFlightState(
+                TrueFlightNativeStatus.Restored,
+                false,
+                "True Flight is inactive; restoration is confirmed.");
+            return;
+        }
+        if (invalidation.PreviousTargetExited)
+        {
+            lock (trueFlightStateGate)
+            {
+                trueFlightStatus = TrueFlightNativeStatus.Unknown;
+                trueFlightRequestedEnabled = false;
+                trueFlightRestorationRequired = false;
+                trueFlightMessage =
+                    "The previous game process exited; no native True Flight state remains.";
+            }
+            return;
+        }
+        SetTrueFlightState(
+            TrueFlightNativeStatus.Unknown,
+            false,
+            "Bridge changed or disconnected; the native flight lease is expiring.");
+    }
+
+    private bool IsTrueFlightActiveOrRequested()
+    {
+        lock (trueFlightStateGate)
+            return trueFlightStatus.Enabled || trueFlightStatus.Restoring || trueFlightRequestedEnabled;
+    }
+
+    private void SetTrueFlightState(
+        TrueFlightNativeStatus status,
+        bool requested,
+        string message)
+    {
+        lock (trueFlightStateGate)
+        {
+            trueFlightStatus = status;
+            trueFlightRequestedEnabled = requested;
+            if (requested || status.Enabled || status.Restoring)
+                trueFlightRestorationRequired = true;
+            else if (status.IsRestored)
+                trueFlightRestorationRequired = false;
+            trueFlightMessage = string.IsNullOrWhiteSpace(message)
+                ? TrueFlightResponseMessage(null, status)
+                : message.Trim();
+        }
+    }
+
+    private static string TrueFlightResponseMessage(
+        BridgeReply? response,
+        TrueFlightNativeStatus status)
+    {
+        if (status.Enabled)
+        {
+            if (status.AuthoritativeAcceptanceConfirmed)
+            {
+                if (status.RemoteOnlineAcceptanceConfirmed)
+                {
+                    return "True Flight is active and online verified; a correlated server-authored " +
+                           $"movement state confirmed Flying at server frame " +
+                           $"{status.AuthoritativeFlyingServerFrame} for outbound frame " +
+                           $"{status.OutboundFlyingServerFrame}.";
+                }
+                return "True Flight is active; the local authoritative simulation confirmed Flying. " +
+                       "Remote online acceptance is not verified.";
+            }
+            if (string.Equals(
+                    status.ServerAcceptance,
+                    TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+                    StringComparison.Ordinal))
+            {
+                return "True Flight is locally active; network input dispatch and a server state update were " +
+                       "observed, but the update does not confirm that the server accepted Flying.";
+            }
+            if (status.NetworkTransportObserved)
+            {
+                return "True Flight is locally active; network input dispatch was observed, but no server " +
+                       "state reply or acceptance was confirmed.";
+            }
+            if (!status.NetworkSessionDetected)
+            {
+                return "True Flight is locally active through the supported Network Physics backend; no " +
+                       "network server session is present.";
+            }
+            return status.NetworkBackendReady
+                ? "True Flight is locally active through the supported Network Physics backend; server " +
+                  "transport and acceptance have not been observed."
+                : "True Flight is locally active, but the Network Physics backend is not ready.";
+        }
+        if (status.Restoring)
+            return "True Flight is locally inactive; restoring the original movement mode.";
+        if (status.RestoreConfirmed)
+            return "True Flight is inactive; restoration is confirmed.";
+        return string.IsNullOrWhiteSpace(response?.Message)
+            ? "True Flight is inactive; restoration is not confirmed."
+            : response.Message.Trim();
     }
 
     public HostCommandResult ResetAllSettings()
@@ -759,13 +1482,113 @@ public sealed class HostSession : IDisposable
 
     public async Task ShutdownBridgeAsync(CancellationToken cancellationToken = default)
     {
-        if (!Runtime.HasActiveBridgeInstance)
-            return;
-        var shutdown = await Runtime.ShutdownAsync(cancellationToken);
-        if (!shutdown.Ok || !shutdown.Success)
+        _ = await ShutdownBridgeWithResultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<HostCommandResult> ShutdownBridgeWithResultAsync(
+        CancellationToken cancellationToken = default)
+    {
+        BeginCloseAdmission();
+        var warmupGateHeld = false;
+        var flightGateHeld = false;
+        try
         {
-            var detail = string.IsNullOrWhiteSpace(shutdown.Message) ? shutdown.Stage : shutdown.Message;
-            Log.Warn("Bridge shutdown was not confirmed: " + detail);
+            await bridgeWarmupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            warmupGateHeld = true;
+            await trueFlightCommandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            flightGateHeld = true;
+            StopTrueFlightHeartbeat();
+            if (!Runtime.HasActiveBridgeInstance)
+            {
+                bool restorationRequired;
+                lock (trueFlightStateGate)
+                    restorationRequired = trueFlightRestorationRequired;
+                if (restorationRequired)
+                {
+                    const string message =
+                        "No active bridge remains to confirm True Flight restoration.";
+                    SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, message);
+                    return new HostCommandResult(false, message, RestorationConfirmed: false);
+                }
+                SetTrueFlightState(TrueFlightNativeStatus.Unknown, false, "True Flight has no active native bridge.");
+                return new HostCommandResult(
+                    true,
+                    "No active bridge requires shutdown.",
+                    RestorationConfirmed: true);
+            }
+
+            var restoration = await SendTrueFlightSetUnderGateAsync(
+                false,
+                ensureReadyForEnable: false,
+                cancellationToken).ConfigureAwait(false);
+            var restorationConfirmed = restoration.Success;
+            if (!restoration.Success)
+            {
+                Log.Warn("True Flight restoration was not confirmed before bridge shutdown: " + restoration.Message);
+                lock (trueFlightStateGate)
+                    trueFlightRestorationRequired = true;
+            }
+
+            BridgeReply shutdown;
+            try
+            {
+                shutdown = await Runtime.ShutdownAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (restorationConfirmed)
+            {
+                const string message =
+                    "Bridge shutdown timed out after True Flight restoration was confirmed.";
+                SetTrueFlightState(
+                    TrueFlightNativeStatus.Restored,
+                    false,
+                    "True Flight is inactive; restoration is confirmed.");
+                return new HostCommandResult(
+                    false,
+                    message,
+                    RestorationConfirmed: true);
+            }
+            if (shutdown.TrueFlightRestored is bool shutdownRestored)
+                restorationConfirmed = shutdownRestored;
+            if (!shutdown.Ok || !shutdown.Success)
+            {
+                var detail = string.IsNullOrWhiteSpace(shutdown.Message) ? shutdown.Stage : shutdown.Message;
+                Log.Warn("Bridge shutdown was not confirmed: " + detail);
+                if (restorationConfirmed)
+                {
+                    SetTrueFlightState(
+                        TrueFlightNativeStatus.Restored,
+                        false,
+                        "True Flight is inactive; restoration is confirmed.");
+                }
+                else
+                {
+                    SetTrueFlightState(
+                        TrueFlightNativeStatus.Unknown,
+                        false,
+                        "Bridge shutdown did not confirm True Flight restoration.");
+                    lock (trueFlightStateGate)
+                        trueFlightRestorationRequired = true;
+                }
+                return new HostCommandResult(
+                    false,
+                    "Bridge shutdown was not confirmed: " + detail,
+                    RestorationConfirmed: restorationConfirmed);
+            }
+            SetTrueFlightState(
+                TrueFlightNativeStatus.Restored,
+                false,
+                "True Flight is inactive; restoration is confirmed.");
+            return new HostCommandResult(
+                true,
+                "Bridge shutdown and True Flight restoration are confirmed.",
+                RestorationConfirmed: true);
+        }
+        finally
+        {
+            if (flightGateHeld)
+                trueFlightCommandGate.Release();
+            if (warmupGateHeld)
+                bridgeWarmupGate.Release();
         }
     }
 
@@ -1420,6 +2243,13 @@ public sealed class HostSession : IDisposable
             canUndoPaintSettings = paintSettingsUndo is not null;
             coverage = paintCoverage;
         }
+        TrueFlightNativeStatus flightStatus;
+        string flightMessage;
+        lock (trueFlightStateGate)
+        {
+            flightStatus = trueFlightStatus;
+            flightMessage = trueFlightMessage;
+        }
         var modsAvailable = string.Equals(service, "ready", StringComparison.Ordinal);
         ModuleCatalogResult moduleCatalog;
         string moduleHostGeneration;
@@ -1446,7 +2276,27 @@ public sealed class HostSession : IDisposable
             new RuntimeSnapshot(process, bridge, service, percent, progressSource, pass, passProgress, passEta, eta, elapsed, batch, pacing, queue, Log.Text, PaintRunning, progress is not null, DiagnosticsState.Snapshot(Paths)),
             new ModsSnapshot(
                 new AutoPaintModSnapshot(modsAvailable, PaintRunning),
-                new PaintStudioModSnapshot(Available: true)),
+                new PaintStudioModSnapshot(Available: true),
+                new TrueFlightModSnapshot(
+                    modsAvailable,
+                    flightStatus.Enabled,
+                    flightStatus.Restoring,
+                    flightStatus.RestoreConfirmed,
+                    flightStatus.NetworkBackendReady,
+                    flightStatus.NetworkSessionDetected,
+                    flightStatus.NetworkTransportObserved,
+                    flightStatus.ServerReplyObserved,
+                    flightStatus.ServerAccepted,
+                    flightStatus.ServerAcceptance,
+                    flightStatus.OnlineVerified,
+                    flightStatus.AuthorityConfirmation,
+                    flightStatus.ReplicationRoute,
+                    flightStatus.NetworkPayloadSchemaValid,
+                    flightStatus.ExactFlyingInputSubmitted,
+                    flightStatus.OutboundFlyingServerFrame,
+                    flightStatus.AuthoritativeFlyingServerFrame,
+                    flightStatus.AuthoritativeConfirmationFresh,
+                    flightMessage)),
             new PaintStudioSnapshot(
                 Settings.Paint.DetailResolutionPercent,
                 presets.Select(preset => new PaintPresetSnapshot(
@@ -1497,6 +2347,7 @@ public sealed class HostSession : IDisposable
                 paint.FillMetallic,
                 paint.FillRoughness,
                 paint.UsesFill),
+            new FlightSnapshot(settings.Flight.ToggleHotkey),
             new AppSnapshot(
                 settings.GameProcessName,
                 settings.AlwaysOnTop,
@@ -1579,6 +2430,7 @@ public sealed class HostSession : IDisposable
             ["paint.material"] = map["paint.autoMaterial"] || map["paint.metallic"] || map["paint.roughness"],
             ["regions"] = map["paint.frontRegionMode"] || map["paint.sideRegionMode"] || map["paint.backRegionMode"],
             ["fill.material"] = map["paint.fillColor"] || map["paint.fillMetallic"] || map["paint.fillRoughness"],
+            ["flight"] = map["flight.toggleHotkey"],
             ["app"] = map["app.processName"] || map["app.alwaysOnTop"] || map["app.opacity"] || map["app.themeColor"] ||
                     map["app.startHotkey"] || map["app.previewHotkey"] || map["app.unpreviewHotkey"] || map["app.stopHotkey"]
         };
@@ -1609,6 +2461,7 @@ public sealed class HostSession : IDisposable
         "app.previewHotkey" => left.PreviewHotkey == right.PreviewHotkey,
         "app.unpreviewHotkey" => left.UnPreviewHotkey == right.UnPreviewHotkey,
         "app.stopHotkey" => left.StopHotkey == right.StopHotkey,
+        "flight.toggleHotkey" => left.Flight.ToggleHotkey == right.Flight.ToggleHotkey,
         _ => true
     };
 
@@ -1641,6 +2494,7 @@ public sealed class HostSession : IDisposable
             case "app.previewHotkey": settings.PreviewHotkey = defaults.PreviewHotkey; break;
             case "app.unpreviewHotkey": settings.UnPreviewHotkey = defaults.UnPreviewHotkey; break;
             case "app.stopHotkey": settings.StopHotkey = defaults.StopHotkey; break;
+            case "flight.toggleHotkey": settings.Flight.ToggleHotkey = defaults.Flight.ToggleHotkey; break;
             default: throw new ArgumentException($"Unknown setting: {key}");
         }
     }
@@ -1683,6 +2537,7 @@ public sealed class HostSession : IDisposable
             case "app.previewHotkey": settings.PreviewHotkey = HotkeySet.Normalize(value.GetString()); break;
             case "app.unpreviewHotkey": settings.UnPreviewHotkey = HotkeySet.Normalize(value.GetString()); break;
             case "app.stopHotkey": settings.StopHotkey = HotkeySet.Normalize(value.GetString()); break;
+            case "flight.toggleHotkey": settings.Flight.ToggleHotkey = HotkeySet.Normalize(value.GetString()); break;
             default: throw new ArgumentException($"Unknown setting: {key}");
         }
     }

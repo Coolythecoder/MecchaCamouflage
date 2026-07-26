@@ -264,10 +264,59 @@ a:hover {
   background: var(--surface-low);
 }
 
-.studio-stack {
+.studio-stack,
+.flight-stack {
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.flight-hotkey-row {
+  grid-column: 1 / -1;
+}
+
+.flight-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.flight-controls > span {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 2px;
+  padding: 9px;
+  background: var(--surface-low);
+}
+
+.flight-controls kbd {
+  min-width: 28px;
+  border: 1px solid var(--hairline);
+  border-bottom-color: var(--muted);
+  border-radius: 2px;
+  padding: 2px 5px;
+  background: var(--surface-highest);
+  color: var(--text);
+  font: 700 11px/15px var(--font-mono);
+  text-align: center;
+}
+
+.flight-controls b {
+  overflow: hidden;
+  margin-left: auto;
+  color: var(--muted);
+  font: 700 11px/15px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flight-replication-note {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font: 12px/17px var(--font-mono);
 }
 
 .preset-grid {

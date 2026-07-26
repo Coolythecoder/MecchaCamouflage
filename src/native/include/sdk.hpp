@@ -13,8 +13,6 @@ namespace sdk
         constexpr std::uintptr_t UPlayer_PlayerController = 0x0030;
         constexpr std::uintptr_t Controller_ControlRotation = 0x0320;
         constexpr std::uintptr_t PlayerController_PlayerCameraManager = 0x0360;
-        constexpr std::uintptr_t BP_FirstPersonCharacter_RuntimePaintable = 0x0B68;
-        constexpr std::uintptr_t RuntimePaintable_CurrentBrushSettings = 0x0170;
         constexpr std::uintptr_t SceneCapture2D_CaptureComponent2D = 0x02B8;
         constexpr std::uintptr_t SceneCaptureComponent_CaptureSource = 0x0241;
         constexpr std::uintptr_t SceneCaptureComponent_CaptureFlags = 0x0242;

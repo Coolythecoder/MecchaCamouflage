@@ -6,10 +6,217 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 int main()
 {
+    bool parsed_enabled = false;
+    using FlightDirection = runtime_contract::TrueFlightParameterDirection;
+    using FlightJobState = runtime_contract::TrueFlightJobTerminalState;
+    std::atomic<FlightJobState> cancel_wins{FlightJobState::Pending};
+    const bool cancel_wins_started = runtime_contract::true_flight_job_try_start(cancel_wins);
+    const bool cancel_wins_cancelled = runtime_contract::true_flight_job_try_cancel(cancel_wins);
+    const bool cancel_wins_commit_rejected =
+        !runtime_contract::true_flight_job_try_commit(cancel_wins);
+    std::atomic<FlightJobState> commit_wins{FlightJobState::Pending};
+    const bool commit_wins_started = runtime_contract::true_flight_job_try_start(commit_wins);
+    const bool commit_wins_committed = runtime_contract::true_flight_job_try_commit(commit_wins);
+    const bool commit_wins_cancel_rejected =
+        !runtime_contract::true_flight_job_try_cancel(commit_wins);
+    std::mutex flight_lifecycle_mutex{};
+    std::atomic<bool> flight_public_admission{true};
+    auto flight_close_lease = runtime_contract::true_flight_close_public_admission_linearized(
+        flight_lifecycle_mutex,
+        flight_public_admission);
+    const bool flight_close_linearized = flight_close_lease.owns_lock() &&
+                                         !flight_public_admission.load(std::memory_order_acquire);
+    flight_close_lease.unlock();
+    runtime_contract::TrueFlightSharedDispatchState flight_dispatch_state{};
+    const bool flight_outer_dispatch_admitted = flight_dispatch_state.try_enter();
+    const bool flight_nested_dispatch_rejected = !flight_dispatch_state.try_enter();
+    flight_dispatch_state.request_repost();
+    const bool flight_outer_dispatch_requested_repost = flight_dispatch_state.leave();
+    const bool flight_followup_dispatch_admitted = flight_dispatch_state.try_enter();
+    const bool flight_followup_dispatch_did_not_repost = !flight_dispatch_state.leave();
+    if (!runtime_contract::true_flight_ufunction_header_valid(
+            3, 0x10, runtime_contract::TrueFlightNoReturnValueOffset,
+            3, 0x10, runtime_contract::TrueFlightNoReturnValueOffset) ||
+        !runtime_contract::true_flight_ufunction_header_valid(3, 0x28, 0x18, 3, 0x28, 0x18) ||
+        !runtime_contract::true_flight_ufunction_header_valid(1, 0x08, 0, 1, 0x08, 0) ||
+        !runtime_contract::true_flight_ufunction_header_valid(1, 0x18, 0, 1, 0x18, 0) ||
+        !runtime_contract::true_flight_ufunction_header_valid(2, 0x18, 0x10, 2, 0x18, 0x10) ||
+        !runtime_contract::true_flight_ufunction_header_valid(
+            1, 0x08, runtime_contract::TrueFlightNoReturnValueOffset,
+            1, 0x08, runtime_contract::TrueFlightNoReturnValueOffset) ||
+        !runtime_contract::true_flight_ufunction_header_valid(1, 0x01, 0, 1, 0x01, 0) ||
+        runtime_contract::true_flight_ufunction_header_valid(2, 0x10, 0xffff, 3, 0x10, 0xffff) ||
+        runtime_contract::true_flight_ufunction_header_valid(3, 0x18, 0xffff, 3, 0x10, 0xffff) ||
+        runtime_contract::true_flight_ufunction_header_valid(3, 0x10, 0, 3, 0x10, 0xffff) ||
+        runtime_contract::true_flight_ufunction_header_valid(1, 0x0c, 0, 1, 0x08, 0) ||
+        runtime_contract::true_flight_ufunction_header_valid(2, 0x20, 0x10, 2, 0x18, 0x10) ||
+        !runtime_contract::true_flight_parameter_direction_valid(0x80, FlightDirection::Input) ||
+        !runtime_contract::true_flight_parameter_direction_valid(0x180, FlightDirection::Output) ||
+        !runtime_contract::true_flight_parameter_direction_valid(0x580, FlightDirection::Return) ||
+        !runtime_contract::true_flight_parameter_direction_valid(0x1000000000000080ULL,
+                                                                  FlightDirection::Input) ||
+        runtime_contract::true_flight_parameter_direction_valid(0x180, FlightDirection::Input) ||
+        runtime_contract::true_flight_parameter_direction_valid(0x580, FlightDirection::Output) ||
+        runtime_contract::true_flight_parameter_direction_valid(0x80, FlightDirection::Return) ||
+        !runtime_contract::true_flight_enable_commit_allowed(true, false) ||
+        runtime_contract::true_flight_enable_commit_allowed(false, false) ||
+        runtime_contract::true_flight_enable_commit_allowed(true, true) ||
+        !flight_close_linearized ||
+        !flight_outer_dispatch_admitted || !flight_nested_dispatch_rejected ||
+        !flight_outer_dispatch_requested_repost || !flight_followup_dispatch_admitted ||
+        !flight_followup_dispatch_did_not_repost ||
+        !runtime_contract::true_flight_heartbeat_lease_current(100, 3600, 3500) ||
+        runtime_contract::true_flight_heartbeat_lease_current(100, 3601, 3500) ||
+        runtime_contract::true_flight_heartbeat_lease_current(0, 100, 3500) ||
+        runtime_contract::true_flight_heartbeat_lease_current(101, 100, 3500) ||
+        !runtime_contract::true_flight_restore_mode_accepted(true, 17, 2, true, 17, 2) ||
+        runtime_contract::true_flight_restore_mode_accepted(true, 17, 2, true, 18, 2) ||
+        runtime_contract::true_flight_restore_mode_accepted(true, 17, 2, true, 17, 3) ||
+        runtime_contract::true_flight_restore_mode_accepted(false, 17, 2, true, 17, 2) ||
+        !runtime_contract::true_flight_network_evidence_visible(true, false) ||
+        runtime_contract::true_flight_network_evidence_visible(false, false) ||
+        runtime_contract::true_flight_network_evidence_visible(true, true) ||
+        !runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, false, true, true, true, true, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            false, false, true, true, true, true, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, true, true, true, true, true, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, false, false, true, true, true, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, false, true, false, true, true, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, false, true, true, true, false, true, 21, 0, true, 21, 0) ||
+        runtime_contract::true_flight_local_authority_mode_confirmed(
+            true, false, true, true, true, true, true, 21, 1, true, 21, 0) ||
+        !runtime_contract::true_flight_rewind_history_header_valid(
+            3, 4, 3, 122, 122, 2) ||
+        runtime_contract::true_flight_rewind_history_header_valid(
+            0, 0, 0, -1, 0, 0) ||
+        runtime_contract::true_flight_rewind_history_header_valid(
+            3, 4, 2, 122, 122, 2) ||
+        runtime_contract::true_flight_rewind_history_header_valid(
+            3, 4, 3, 122, 122, 1) ||
+        !runtime_contract::true_flight_outbound_marker_is_current(true, 122, 122) ||
+        runtime_contract::true_flight_outbound_marker_is_current(true, 121, 122) ||
+        runtime_contract::true_flight_outbound_marker_is_current(false, 122, 122) ||
+        !runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            true, true, true, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, false, true, true, true, false,
+            true, true, true, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, true,
+            true, true, true, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            false, true, true, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            true, false, true, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            true, true, false, 120, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            true, true, true, 122, 121) ||
+        runtime_contract::true_flight_remote_server_mode_confirmed(
+            true, false, true, true, true, true, true, true, true, true, false,
+            true, true, true, 121, 121) ||
+        !cancel_wins_started || !cancel_wins_cancelled || !cancel_wins_commit_rejected ||
+        cancel_wins.load() != FlightJobState::Cancelled ||
+        !commit_wins_started || !commit_wins_committed || !commit_wins_cancel_rejected ||
+        commit_wins.load() != FlightJobState::Committed ||
+        !runtime_contract::true_flight_dispatch_lane_can_uninstall(
+            false, false, 0, 0, false) ||
+        runtime_contract::true_flight_dispatch_lane_can_uninstall(
+            false, false, 0, 1, false) ||
+        runtime_contract::true_flight_dispatch_lane_can_uninstall(
+            false, false, -1, 0, false) ||
+        runtime_contract::true_flight_dispatch_lane_can_uninstall(
+            false, false, 0, 0, true) ||
+        !runtime_contract::process_event_install_rollback_confirmed(
+            false, false, false, true) ||
+        !runtime_contract::process_event_install_rollback_confirmed(
+            true, true, true, true) ||
+        runtime_contract::process_event_install_rollback_confirmed(
+            true, false, false, true) ||
+        runtime_contract::process_event_install_rollback_confirmed(
+            true, true, false, true) ||
+        runtime_contract::process_event_install_rollback_confirmed(
+            true, true, true, false) ||
+        !runtime_contract::process_event_teardown_current_original_confirmed(
+            false, false) ||
+        !runtime_contract::process_event_teardown_current_original_confirmed(
+            true, true) ||
+        runtime_contract::process_event_teardown_current_original_confirmed(
+            true, false) ||
+        !runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_set\",\"enabled\":true}",
+            "true_flight_set",
+            true,
+            parsed_enabled) ||
+        !parsed_enabled ||
+        !runtime_contract::parse_canonical_true_flight_request(
+            " { \"enabled\" : false, \"type\" : \"true_flight_set\" } ",
+            "true_flight_set",
+            true,
+            parsed_enabled) ||
+        parsed_enabled ||
+        !runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_status\"}",
+            "true_flight_status",
+            false,
+            parsed_enabled) ||
+        runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_set\",\"note\":\"\\\"enabled\\\":true\"}",
+            "true_flight_set",
+            true,
+            parsed_enabled) ||
+        runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_set\",\"enabled\":true,\"enabled\":false}",
+            "true_flight_set",
+            true,
+            parsed_enabled) ||
+        runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_set\",\"enabled\":1}",
+            "true_flight_set",
+            true,
+            parsed_enabled) ||
+        runtime_contract::parse_canonical_true_flight_request(
+            "{\"type\":\"true_flight_status\"} trailing",
+            "true_flight_status",
+            false,
+            parsed_enabled))
+    {
+        return 30;
+    }
+
+    if (!runtime_contract::true_flight_collection_header_valid(1, 1) ||
+        !runtime_contract::true_flight_collection_header_valid(2, 8) ||
+        runtime_contract::true_flight_collection_header_valid(0, 0) ||
+        runtime_contract::true_flight_collection_header_valid(2, 1) ||
+        runtime_contract::true_flight_collection_header_valid(3, 3) ||
+        runtime_contract::true_flight_collection_header_valid(1, 9) ||
+        !runtime_contract::true_flight_axis_input_valid(0.0, -1.0, 1.0) ||
+        runtime_contract::true_flight_axis_input_valid(1.01, 0.0, 0.0) ||
+        runtime_contract::true_flight_axis_input_valid(
+            std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0) ||
+        !runtime_contract::true_flight_mover_vector_valid(1200.0, 0.0, -20.0) ||
+        runtime_contract::true_flight_mover_vector_valid(0.0, 0.0, 1.0e10) ||
+        !runtime_contract::true_flight_world_vector_valid(100000.0, -100000.0, 500.0) ||
+        runtime_contract::true_flight_world_vector_valid(0.0, 0.0, 1.0e13))
+    {
+        return 29;
+    }
+
     sdk::FTransform valid{};
     valid.Rotation = {0.0, 0.0, 0.705717, 0.708494};
     valid.Translation = {-295.483835, 6223.716973, 8.323874};
