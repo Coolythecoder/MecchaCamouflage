@@ -23,9 +23,55 @@ research build script when those capabilities are required.
 - **Unverified**: plausible or observed once, but insufficient for a product or
   release claim.
 
-## update3.3.0 build contract
+## Current 3.9.1-era build contract
 
-The current exact-gated target is the 26 July 2026 Steam release
+The current exact-gated target is Steam public Build ID `24779108`, depot
+`4704691`, manifest `3743212327450105634`, published on 17 August 2026. The
+latest official release announcement before that public-depot rebuild is
+[3.9.1](https://store.steampowered.com/news/app/4704690/view/1840944183784074),
+posted on 16 August; Steam does not expose a separate version label for the
+following day's build, so this document calls it the **3.9.1-era** build rather
+than inferring a newer version. The Build ID is also recorded by
+[SteamDB](https://steamdb.info/patchnotes/24779108/). The installed Steam
+manifest and executable were checked independently.
+
+| Executable identity | Build 24779108 value |
+| --- | ---: |
+| SHA-256 | `3318144323D2D28B793E2A7917F9781CE06B11040810DBFD71138F566797BF98` |
+| PE timestamp | `0x6F76EF41` |
+| `SizeOfImage` | `0x0A57D000` |
+| PE checksum | `0x0A1C289D` |
+| raw `.text` size | `0x076EFC00` |
+| raw `.text` bridge FNV-1a-style 64 (basis `1469598103934665603`) | `0x0B374C640377D084` |
+
+The native packed receiver contract for this build is:
+
+| Target | RVA |
+| --- | ---: |
+| `MulticastPackedPaintBatch` thunk | `0x512CD60` |
+| vtable implementation | `0x51597C0` |
+| packed decoder | `0x516B720` |
+| enqueue inner | `0x514BF30` |
+| compact-stroke expander | `0x514C830` |
+| skeletal preflight | `0x51626C0` |
+| component-context resolver | `0x3ACC810` |
+| manager resolver | `0x5133D30` |
+| manager enqueue | `0x5179AD0` |
+| queue coalescer | `0x51798D0` |
+
+The retained internal no-resend research route uses thunk `0x512DAB0`,
+implementation `0x515D750`, stroke constructor `0x5121EB0`, and common apply
+function `0x513FB30`. Static disassembly confirms that this build retains the
+extended `BodyType` parameter layout, version 1/version 2 packed decoder,
+component source GUID at `0x2E0`, and the update3.3-era component layout. Every
+route remains gated by the full PE and raw `.text` identity plus the existing
+function-local byte and call-target anchors. The identity and anchors have been
+verified statically; host/client paint delivery on this build remains a live
+multiplayer validation boundary.
+
+## Retained update3.3.0 build contract
+
+The retained prior target is the 26 July 2026 Steam release
 `update3.3.0`, public Build ID `24396565`, depot `4704691`, manifest
 `788404145099908491`. The release label comes from the
 [official Steam announcement](https://store.steampowered.com/news/app/4704690/view/1839041357033614);

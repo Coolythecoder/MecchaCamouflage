@@ -145,17 +145,25 @@ True Flight uses three authenticated controller-only commands:
 - `{"type":"true_flight_status"}`
 - `{"type":"true_flight_heartbeat"}`
 
-Enabling resolves the exact local pawn and its extended Mover component on the
-game thread, snapshots the current movement-mode name, and validates the cooked
-`OnProduceInputInBlueprint` and `MyClimbingInputBatch` layouts. It also requires
-the live Mover liaison to expose the supported Network Physics component and
-validates that component's replicated proxy and RPC schemas before flight can
-be enabled. The hook samples camera-relative keys before the Blueprint
+Enabling resolves the exact local pawn and its native Character Mover component
+on the game thread, snapshots the current movement-mode name, and validates the
+cooked `OnProduceInputInBlueprint` and `MyClimbingInputBatch` layouts. It also
+requires the live Mover liaison to expose the supported Network Physics
+component and validates that component's replicated proxy and RPC schemas
+before flight can be enabled. The hook samples camera-relative keys before the Blueprint
 executes, then writes `Flying` only to the returned
 `FCharacterDefaultInputs.SuggestedMovementMode` after the Blueprint has built
 its output collection. It does not teleport the pawn, disable collision,
 invoke the game's no-op `SetMovementMode(Server)` graph, or invent a speed
 control.
+
+Build `24779108` changed the older Blueprint `GetCharacterMoverComp` interface
+to return null and replaced the extended mover with a
+`DynamicCrouchMoverComponent`. The runtime therefore resolves the inherited,
+typed `GetMoverComponent` return first and validates it against the exact
+`/Script/Mover.CharacterMoverComponent` base; the old Blueprint interface is a
+retained-build fallback. All later input, liaison, Network Physics, and history
+schema gates still apply.
 
 The managed host renews a native dead-man lease while flight is enabled. A
 disable command, stale heartbeat, bridge loss, pawn/world replacement, or
@@ -170,8 +178,8 @@ acceptance additionally requires exact reflected UE 5.6 schemas for
 `TDataRewindHistory` containers. The bridge records only the newest outbound
 history entry when that entry itself carries `Flying`, then requires a
 server-authored replicated state whose newest entry carries `Flying` at a
-strictly later server frame. The confirmation is withdrawn on a newer mismatch
-or when its bounded freshness lease expires. Only that causal proof emits
+strictly later server frame. The confirmation is withdrawn on a newer validated
+mismatch or when its bounded freshness lease expires. Only that causal proof emits
 `server_acceptance:"remote_server_mode_confirmed"`, `server_accepted:true`, and
 `online_verified:true`. A generic rep-notify, a corrected input, an older ring
 entry, a malformed history, or a mode mismatch remains unconfirmed.

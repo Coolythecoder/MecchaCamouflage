@@ -29,9 +29,9 @@
 - **Module SDK v1** — loads trusted local Web modules through validated
   manifests, isolated origins, explicit paint and data permissions, broad
   browser networking, and native process-memory permissions.
-- **MECCHA CHAMELEON update3.3.0 support** — Steam Build ID `24396565` is the
-  current exact-gated native runtime target; older reviewed identities remain
-  fail-closed compatibility routes.
+- **Current MECCHA CHAMELEON support** — Steam Build ID `24779108` (the
+  3.9.1-era public build) is the current exact-gated native runtime target;
+  older reviewed identities remain fail-closed compatibility routes.
 
 ## Build and run
 

@@ -13,7 +13,9 @@ public sealed class HostSession : IDisposable
     private static readonly TimeSpan TrueFlightHeartbeatInterval = TimeSpan.FromMilliseconds(400);
     private static readonly TimeSpan TrueFlightStatusInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan TrueFlightRestoreTimeout = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan TrueFlightServerAcceptanceTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan TrueFlightServerAcceptanceTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan TrueFlightServerAcceptanceProgressExtension = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TrueFlightServerAcceptanceMaximumTimeout = TimeSpan.FromSeconds(20);
     // This outer budget covers the managed disable/restore phase before the
     // native shutdown request, not just native teardown. The bridge client can
     // spend 15s waiting for shutdown after several seconds of restore polling.
@@ -52,6 +54,18 @@ public sealed class HostSession : IDisposable
         PreDispatchPending,
         Sending,
         AcceptedAwaitingTerminal
+    }
+
+    private readonly record struct TrueFlightAcceptanceProgress(
+        bool Valid,
+        ulong ServerReceiveInputCalls,
+        ulong OnRepStatesCalls)
+    {
+        public bool IsAfter(TrueFlightAcceptanceProgress previous) =>
+            Valid &&
+            (!previous.Valid ||
+             ServerReceiveInputCalls > previous.ServerReceiveInputCalls ||
+             OnRepStatesCalls > previous.OnRepStatesCalls);
     }
 
     public HostSession(string version)
@@ -490,6 +504,14 @@ public sealed class HostSession : IDisposable
                 cancellationToken).ConfigureAwait(false);
             if (enabled && result.Success && TrueFlightEnabled)
                 StartTrueFlightHeartbeat();
+            var logMessage = $"True Flight: {(enabled ? "enable" : "disable")}: " +
+                             (string.IsNullOrWhiteSpace(result.Message)
+                                 ? (result.Success ? "confirmed" : "failed")
+                                 : result.Message);
+            if (result.Success)
+                Log.Info(logMessage);
+            else
+                Log.Warn(logMessage);
             return result;
         }
         catch (OperationCanceledException)
@@ -498,6 +520,7 @@ public sealed class HostSession : IDisposable
                 TrueFlightNativeStatus.Unknown,
                 false,
                 "True Flight request was canceled; its native lease will expire.");
+            Log.Warn("True Flight: request canceled; the native lease will expire.");
             return new HostCommandResult(false, "True Flight request was canceled.");
         }
         finally
@@ -694,6 +717,7 @@ public sealed class HostSession : IDisposable
             {
                 return await WaitForTrueFlightServerAcceptanceUnderGateAsync(
                     nativeStatus,
+                    response,
                     cancellationToken).ConfigureAwait(false);
             }
             return new HostCommandResult(
@@ -715,9 +739,13 @@ public sealed class HostSession : IDisposable
 
     private async Task<HostCommandResult> WaitForTrueFlightServerAcceptanceUnderGateAsync(
         TrueFlightNativeStatus status,
+        BridgeReply initialResponse,
         CancellationToken cancellationToken)
     {
-        var deadline = DateTimeOffset.UtcNow + TrueFlightServerAcceptanceTimeout;
+        var started = DateTimeOffset.UtcNow;
+        var deadline = started + TrueFlightServerAcceptanceTimeout;
+        var maximumDeadline = started + TrueFlightServerAcceptanceMaximumTimeout;
+        var progress = ReadTrueFlightAcceptanceProgress(initialResponse);
         while (status.Enabled && status.NetworkSessionDetected && !status.ServerAccepted &&
                DateTimeOffset.UtcNow < deadline)
         {
@@ -744,6 +772,16 @@ public sealed class HostSession : IDisposable
                 return new HostCommandResult(
                     false,
                     "True Flight server acceptance came from a stale bridge.");
+            }
+
+            var nextProgress = ReadTrueFlightAcceptanceProgress(response);
+            if (nextProgress.IsAfter(progress))
+            {
+                progress = nextProgress;
+                var extendedDeadline = DateTimeOffset.UtcNow +
+                                       TrueFlightServerAcceptanceProgressExtension;
+                if (extendedDeadline > deadline)
+                    deadline = extendedDeadline < maximumDeadline ? extendedDeadline : maximumDeadline;
             }
         }
 
@@ -777,6 +815,40 @@ public sealed class HostSession : IDisposable
             false,
             failure + suffix,
             rollback.RestorationConfirmed ?? rollbackStatus.IsRestored);
+    }
+
+    private static TrueFlightAcceptanceProgress ReadTrueFlightAcceptanceProgress(BridgeReply response)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(response.Raw);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object ||
+                metadata.EnumerateObject().Count(property =>
+                    property.NameEquals("server_receive_input_calls")) != 1 ||
+                metadata.EnumerateObject().Count(property =>
+                    property.NameEquals("on_rep_states_calls")) != 1 ||
+                !metadata.TryGetProperty(
+                    "server_receive_input_calls",
+                    out var serverReceiveInputCallsElement) ||
+                !serverReceiveInputCallsElement.TryGetUInt64(out var serverReceiveInputCalls) ||
+                !metadata.TryGetProperty("on_rep_states_calls", out var onRepStatesCallsElement) ||
+                !onRepStatesCallsElement.TryGetUInt64(out var onRepStatesCalls))
+            {
+                return default;
+            }
+
+            return new TrueFlightAcceptanceProgress(
+                Valid: true,
+                ServerReceiveInputCalls: serverReceiveInputCalls,
+                OnRepStatesCalls: onRepStatesCalls);
+        }
+        catch (JsonException)
+        {
+            return default;
+        }
     }
 
     private async Task<HostCommandResult> WaitForTrueFlightRestoredUnderGateAsync(
@@ -900,6 +972,8 @@ public sealed class HostSession : IDisposable
         CancellationTokenSource cancellation)
     {
         DateTimeOffset? serverAcceptanceDeadline = null;
+        DateTimeOffset? serverAcceptanceMaximumDeadline = null;
+        TrueFlightAcceptanceProgress serverAcceptanceProgress = default;
         try
         {
             using var timer = new PeriodicTimer(TrueFlightHeartbeatInterval);
@@ -934,9 +1008,33 @@ public sealed class HostSession : IDisposable
                     {
                         if (nativeStatus.NetworkSessionDetected && !nativeStatus.ServerAccepted)
                         {
-                            serverAcceptanceDeadline ??=
-                                DateTimeOffset.UtcNow + TrueFlightServerAcceptanceTimeout;
-                            if (DateTimeOffset.UtcNow >= serverAcceptanceDeadline.Value)
+                            var now = DateTimeOffset.UtcNow;
+                            if (serverAcceptanceDeadline is null)
+                            {
+                                serverAcceptanceDeadline = now + TrueFlightServerAcceptanceTimeout;
+                                serverAcceptanceMaximumDeadline =
+                                    now + TrueFlightServerAcceptanceMaximumTimeout;
+                                serverAcceptanceProgress =
+                                    ReadTrueFlightAcceptanceProgress(response);
+                            }
+                            else
+                            {
+                                var nextProgress = ReadTrueFlightAcceptanceProgress(response);
+                                if (nextProgress.IsAfter(serverAcceptanceProgress))
+                                {
+                                    serverAcceptanceProgress = nextProgress;
+                                    var extendedDeadline =
+                                        now + TrueFlightServerAcceptanceProgressExtension;
+                                    if (extendedDeadline > serverAcceptanceDeadline.Value &&
+                                        serverAcceptanceMaximumDeadline is { } maximumDeadline)
+                                    {
+                                        serverAcceptanceDeadline = extendedDeadline < maximumDeadline
+                                            ? extendedDeadline
+                                            : maximumDeadline;
+                                    }
+                                }
+                            }
+                            if (now >= serverAcceptanceDeadline.Value)
                             {
                                 _ = await RollBackUnacceptedTrueFlightUnderGateAsync(
                                     "The server did not confirm True Flight acceptance before timeout.",
@@ -949,6 +1047,8 @@ public sealed class HostSession : IDisposable
                             // A disconnected session has no online claim. A
                             // later reconnect starts a fresh bounded admission.
                             serverAcceptanceDeadline = null;
+                            serverAcceptanceMaximumDeadline = null;
+                            serverAcceptanceProgress = default;
                         }
                         continue;
                     }

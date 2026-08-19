@@ -213,6 +213,40 @@ namespace runtime_contract
                entry_local_frame == history_latest_frame;
     }
 
+    constexpr bool true_flight_latest_history_entry_is_unique(
+        int maximum_local_frame,
+        int history_latest_frame,
+        int latest_entry_count)
+    {
+        return history_latest_frame >= 0 &&
+               maximum_local_frame == history_latest_frame &&
+               latest_entry_count == 1;
+    }
+
+    constexpr bool true_flight_collection_candidate_is_unique(
+        int matching_entry_count)
+    {
+        return matching_entry_count == 1;
+    }
+
+    enum class TrueFlightOutboundHistoryObservation : std::uint8_t
+    {
+        Unreadable = 0,
+        ValidatedNonFlying = 1,
+        ValidatedFlying = 2,
+    };
+
+    constexpr bool true_flight_outbound_observation_withdraws_epoch(
+        TrueFlightOutboundHistoryObservation observation,
+        int observed_server_frame,
+        int established_flying_server_frame)
+    {
+        return observation ==
+                   TrueFlightOutboundHistoryObservation::ValidatedNonFlying &&
+               established_flying_server_frame >= 0 &&
+               observed_server_frame > established_flying_server_frame;
+    }
+
     // A remote confirmation is intentionally stricter than merely observing
     // an RPC and a later rep-notify. The outgoing typed payload must contain
     // Flying, and the newest server-authored state at a strictly later server
@@ -230,7 +264,6 @@ namespace runtime_contract
         bool server_reply_observed,
         bool authority_available,
         bool has_authority,
-        bool requested_mode_is_transition,
         bool authoritative_mode_matches,
         bool authoritative_confirmation_fresh,
         int outbound_server_frame,
@@ -241,8 +274,7 @@ namespace runtime_contract
                network_payload_schema_valid && flying_input_patched &&
                exact_flying_input_submitted && network_transport_observed &&
                server_reply_observed && authority_available && !has_authority &&
-               requested_mode_is_transition && authoritative_mode_matches &&
-               authoritative_confirmation_fresh &&
+               authoritative_mode_matches && authoritative_confirmation_fresh &&
                outbound_server_frame >= 0 &&
                authoritative_server_frame > outbound_server_frame;
     }

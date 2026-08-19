@@ -358,6 +358,28 @@ static void TrueFlightNativeMetadataIsAuthoritative()
     Assert(TrueFlightProtocol.TryReadEnabled(enabledReply, out var enabled, out _) && enabled,
         "the compatibility enabled projection should use the strict status model");
 
+    var progressReader = typeof(HostSession).GetMethod(
+        "ReadTrueFlightAcceptanceProgress",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("True Flight acceptance-progress reader missing");
+    var baselineProgress = progressReader.Invoke(null, [enabledReply])
+        ?? throw new InvalidOperationException("True Flight baseline progress missing");
+    var progressedReply = enabledReply with
+    {
+        Raw = TrueFlightStatusJson(
+            enabled: true,
+            serverReceiveInputCalls: 1,
+            onRepStatesCalls: 1)
+    };
+    var progressed = progressReader.Invoke(null, [progressedReply])
+        ?? throw new InvalidOperationException("True Flight advanced progress missing");
+    var isAfter = progressed.GetType().GetMethod("IsAfter")
+        ?? throw new InvalidOperationException("True Flight progress comparison missing");
+    Assert(isAfter.Invoke(progressed, [baselineProgress]) is true,
+        "new server-input or replicated-state activity should extend the bounded acceptance window");
+    Assert(isAfter.Invoke(baselineProgress, [progressed]) is false,
+        "older activity counters must not be treated as forward acceptance progress");
+
     var disabledReply = enabledReply with
     {
         Message = "True Flight is inactive.",
@@ -587,6 +609,8 @@ static string TrueFlightStatusJson(
     int outboundFlyingServerFrame = -1,
     int authoritativeFlyingServerFrame = -1,
     bool authoritativeConfirmationFresh = false,
+    ulong serverReceiveInputCalls = 0,
+    ulong onRepStatesCalls = 0,
     int processId = 4242) => JsonSerializer.Serialize(new
 {
     success = true,
@@ -611,7 +635,9 @@ static string TrueFlightStatusJson(
         exact_flying_input_submitted = exactFlyingInputSubmitted,
         outbound_flying_server_frame = outboundFlyingServerFrame,
         authoritative_flying_server_frame = authoritativeFlyingServerFrame,
-        authoritative_confirmation_fresh = authoritativeConfirmationFresh
+        authoritative_confirmation_fresh = authoritativeConfirmationFresh,
+        server_receive_input_calls = serverReceiveInputCalls,
+        on_rep_states_calls = onRepStatesCalls
     }
 });
 
@@ -907,9 +933,22 @@ static async Task TrueFlightRejectedOnlineAdmissionRollsBackAsync()
         "WaitForTrueFlightServerAcceptanceUnderGateAsync",
         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
         ?? throw new InvalidOperationException("server acceptance wait method missing");
+    var pendingReply = new BridgeReply(
+        Ok: true,
+        Success: true,
+        Stage: "true_flight_set",
+        Message: "pending",
+        Raw: TrueFlightStatusJson(
+            enabled: true,
+            networkSessionDetected: true,
+            networkTransportObserved: true,
+            serverReplyObserved: true,
+            serverAcceptance: TrueFlightNativeStatus.AcceptanceRemoteReplyUnconfirmed,
+            exactFlyingInputSubmitted: true,
+            outboundFlyingServerFrame: 450));
     var task = (Task<HostCommandResult>)(method.Invoke(
         session,
-        [pending, CancellationToken.None])
+        [pending, pendingReply, CancellationToken.None])
         ?? throw new InvalidOperationException("server acceptance wait did not return a task"));
     var result = await task.WaitAsync(TimeSpan.FromSeconds(3));
     await server;
@@ -5676,6 +5715,9 @@ static void TrueFlightProductionLifecycleIsWiredFailClosed()
     var nativeBridge = File.ReadAllText(Path.Combine(
         repository,
         "src", "native", "bridge", "bridge.cpp"));
+    var trueFlightNative = File.ReadAllText(Path.Combine(
+        repository,
+        "src", "native", "bridge", "bridge_true_flight.inc"));
 
     Assert(mainForm.Contains("private const int HotkeyTrueFlight = 5;", StringComparison.Ordinal) &&
            mainForm.Contains("(HotkeyTrueFlight, session.Settings.Flight.ToggleHotkey)", StringComparison.Ordinal) &&
@@ -5694,6 +5736,10 @@ static void TrueFlightProductionLifecycleIsWiredFailClosed()
            !session.Contains("SetTrueFlightRuntimeState", StringComparison.Ordinal),
         "strict native status metadata must replace the former freely assignable runtime flag");
     Assert(session.Contains("TrueFlightServerAcceptanceTimeout", StringComparison.Ordinal) &&
+           session.Contains("TimeSpan.FromSeconds(10)", StringComparison.Ordinal) &&
+           session.Contains("TrueFlightServerAcceptanceProgressExtension", StringComparison.Ordinal) &&
+           session.Contains("TrueFlightServerAcceptanceMaximumTimeout", StringComparison.Ordinal) &&
+           session.Contains("ReadTrueFlightAcceptanceProgress", StringComparison.Ordinal) &&
            session.Contains("WaitForTrueFlightServerAcceptanceUnderGateAsync", StringComparison.Ordinal) &&
            session.Contains("RollBackUnacceptedTrueFlightUnderGateAsync", StringComparison.Ordinal) &&
            session.Contains("The server did not confirm True Flight acceptance before timeout.", StringComparison.Ordinal),
@@ -5701,6 +5747,19 @@ static void TrueFlightProductionLifecycleIsWiredFailClosed()
     Assert(session.Contains("A previous native lease may carry evidence from an earlier", StringComparison.Ordinal) &&
            session.Contains("True Flight could not clear the previous native lease", StringComparison.Ordinal),
         "a new managed enable must clear the old native lease before trusting network evidence");
+    var nativeMoverGetter = trueFlightNative.IndexOf(
+        "call_no_params_return_object(ref, pawn, \"GetMoverComponent\")",
+        StringComparison.Ordinal);
+    var retainedMoverGetter = nativeMoverGetter >= 0
+        ? trueFlightNative.IndexOf(
+            "\"GetCharacterMoverComp\"",
+            nativeMoverGetter,
+            StringComparison.Ordinal)
+        : -1;
+    Assert(nativeMoverGetter >= 0 && retainedMoverGetter > nativeMoverGetter &&
+           trueFlightNative.Contains("ref.find_class(\"CharacterMoverComponent\")", StringComparison.Ordinal) &&
+           trueFlightNative.Contains("/script/mover.charactermovercomponent", StringComparison.Ordinal),
+        "current builds must resolve the inherited typed Character Mover before the retained null-stub fallback");
     Assert(nativeBridge.Contains("\\\"true_flight_online_verification_supported\\\":true", StringComparison.Ordinal) &&
            nativeBridge.Contains("\\\"true_flight_online_verified\\\":false", StringComparison.Ordinal) &&
            !nativeBridge.Contains("\\\"true_flight_online_verified\\\":true", StringComparison.Ordinal),

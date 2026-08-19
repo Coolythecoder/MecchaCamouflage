@@ -548,6 +548,60 @@
         return true;
     }
 
+    auto true_flight_is_supported_mover(Reflection& ref,
+                                        std::uintptr_t mover) -> bool
+    {
+        if (!live_uobject_not_destroyed(mover))
+        {
+            return false;
+        }
+        const auto mover_component_class = ref.find_class("CharacterMoverComponent");
+        return mover_component_class &&
+               lower_copy(ref.object_path(mover_component_class)) ==
+                   "/script/mover.charactermovercomponent" &&
+               true_flight_class_derives_from_class(ref,
+                                                    mover,
+                                                    mover_component_class) &&
+               ref.find_function(mover, "GetMovementModeName") &&
+               ref.find_function(mover, "GetVelocity");
+    }
+
+    auto true_flight_resolve_character_mover(Reflection& ref,
+                                             std::uintptr_t pawn,
+                                             std::uintptr_t& mover,
+                                             std::string& failure) -> bool
+    {
+        mover = call_no_params_return_object(ref, pawn, "GetMoverComponent");
+        if (true_flight_is_supported_mover(ref, mover))
+        {
+            failure.clear();
+            return true;
+        }
+
+        // Retained builds expose this Blueprint interface and return the same
+        // native Mover component. Build 24779108 leaves the interface as an
+        // intentional nullptr stub, so it is a compatibility fallback rather
+        // than the primary resolver.
+        std::string legacy_failure{};
+        if (true_flight_call_no_params_object(ref,
+                                              pawn,
+                                              "GetCharacterMoverComp",
+                                              "CharacterMoverComponent",
+                                              mover,
+                                              legacy_failure) &&
+            true_flight_is_supported_mover(ref, mover))
+        {
+            failure.clear();
+            return true;
+        }
+
+        mover = 0;
+        failure = legacy_failure.empty()
+                      ? "character_mover_component_unavailable"
+                      : "character_mover_component_unavailable:" + legacy_failure;
+        return false;
+    }
+
     auto true_flight_resolve_objects(TrueFlightRuntime& state,
                                      TrueFlightResolvedObjects& out,
                                      std::string& failure) -> bool
@@ -589,18 +643,11 @@
             failure = local_result.available ? "local_pawn_not_locally_controlled" : "is_locally_controlled_unavailable";
             return false;
         }
-        if (!true_flight_call_no_params_object(state.reflection,
-                                               out.pawn,
-                                               "GetCharacterMoverComp",
-                                               "CharacterMoverComponent",
-                                               out.mover,
-                                               failure) ||
-            !live_uobject_not_destroyed(out.mover) ||
-            !true_flight_class_derives_from(state.reflection,
-                                            out.mover,
-                                            "ExtendedPhysicsCharacterMoverComponent"))
+        if (!true_flight_resolve_character_mover(state.reflection,
+                                                 out.pawn,
+                                                 out.mover,
+                                                 failure))
         {
-            failure = failure.empty() ? "extended_physics_character_mover_unavailable" : failure;
             return false;
         }
         return true;
@@ -923,11 +970,13 @@
         const auto previous_net_driver = state.net_driver;
         state.net_driver = 0;
         state.network_session_detected = false;
+        const int net_driver_offset = prop_offset(state.world_net_driver_property);
         if (state.network_session_schema_valid &&
             live_uobject_not_destroyed(state.world) &&
-            prop_offset(state.world_net_driver_property) == 0x38)
+            net_driver_offset >= 0)
         {
-            state.net_driver = safe_read<std::uintptr_t>(state.world + 0x38);
+            state.net_driver = safe_read<std::uintptr_t>(
+                state.world + static_cast<std::uintptr_t>(net_driver_offset));
             state.network_session_detected =
                 live_uobject_not_destroyed(state.net_driver) &&
                 state.net_driver_class &&
@@ -971,7 +1020,6 @@
             (property_class_name == "objectproperty" ||
              property_class_name == "objectptrproperty") &&
             true_flight_property_fits(state.world_net_driver_property, world_size, 8) &&
-            prop_offset(state.world_net_driver_property) == 0x38 &&
             state.net_driver_class && pointed_class == state.net_driver_class &&
             state.reflection.object_name(state.net_driver_class) == "NetDriver" &&
             lower_copy(state.reflection.object_path(state.net_driver_class)) ==
@@ -2019,17 +2067,10 @@
             std::string failure{};
             std::uintptr_t candidate_mover = 0;
             const bool mover_valid = !is_cancelled() &&
-                                     true_flight_call_no_params_object(state.reflection,
-                                                                       candidate,
-                                                                       "GetCharacterMoverComp",
-                                                                       "CharacterMoverComponent",
-                                                                       candidate_mover,
-                                                                       failure) &&
-                                     live_uobject_not_destroyed(candidate_mover) &&
-                                     true_flight_class_derives_from(
-                                         state.reflection,
-                                         candidate_mover,
-                                         "ExtendedPhysicsCharacterMoverComponent");
+                                     true_flight_resolve_character_mover(state.reflection,
+                                                                         candidate,
+                                                                         candidate_mover,
+                                                                         failure);
             const auto mode_function = mover_valid
                                            ? state.reflection.find_function(candidate_mover,
                                                                             "GetMovementModeName")
@@ -2398,12 +2439,14 @@
             return false;
         }
 
-        // The Blueprint-produced context appends MyClimbingInputBatch last.
-        // Once its exact vtable has been learned, serialized Mover histories may
-        // reorder collection entries, so search the small validated collection.
-        const int first_index = collection.num - 1;
-        const int last_index = state.default_input_vtable ? 0 : first_index;
-        for (int index = first_index; index >= last_index; --index)
+        // Collection ordering is not an ABI. Scan the whole bounded collection
+        // and require one structural candidate before learning its exact
+        // vtable. Subsequent serialized histories must contain exactly one
+        // entry with that learned vtable as well.
+        std::uintptr_t selected_input = 0;
+        std::uintptr_t selected_vtable = 0;
+        int matching_entries = 0;
+        for (int index = collection.num - 1; index >= 0; --index)
         {
             TrueFlightSharedPointer candidate{};
             const auto entry = collection.data +
@@ -2422,7 +2465,8 @@
             const auto first_virtual = safe_read<std::uintptr_t>(vtable);
             if (!address_in_main_module(vtable) ||
                 !address_in_main_module_code(first_virtual) ||
-                (state.default_input_vtable && state.default_input_vtable != vtable))
+                (state.default_input_vtable && state.default_input_vtable != vtable) ||
+                (!state.default_input_vtable && !allow_vtable_discovery))
             {
                 continue;
             }
@@ -2443,16 +2487,28 @@
             {
                 continue;
             }
+            ++matching_entries;
+            selected_input = candidate.object;
+            selected_vtable = vtable;
+            if (matching_entries > 1)
+            {
+                break;
+            }
+        }
+        if (runtime_contract::true_flight_collection_candidate_is_unique(
+                matching_entries))
+        {
             if (!state.default_input_vtable)
             {
-                if (!allow_vtable_discovery)
-                {
-                    continue;
-                }
-                state.default_input_vtable = vtable;
+                state.default_input_vtable = selected_vtable;
             }
-            default_input = candidate.object;
+            default_input = selected_input;
             return true;
+        }
+        if (matching_entries > 1)
+        {
+            failure = "default_input_unidentified:typed_entry_ambiguous";
+            return false;
         }
         failure = "default_input_unidentified:typed_entry_not_found";
         return false;
@@ -2654,18 +2710,19 @@
                flags[0] <= 1 && flags[1] <= 1 && flags[2] <= 1;
     }
 
-    auto true_flight_find_outbound_flying_frame(TrueFlightRuntime& state,
-                                                 std::uintptr_t proxy_address,
-                                                 int& flying_server_frame) -> bool
+    auto true_flight_classify_outbound_history(TrueFlightRuntime& state,
+                                                std::uintptr_t proxy_address,
+                                                int& observed_server_frame)
+        -> runtime_contract::TrueFlightOutboundHistoryObservation
     {
-        flying_server_frame = -1;
+        observed_server_frame = -1;
         if (!state.network_payload_schema_valid || !state.flying_name_valid ||
             !state.default_input_vtable ||
             state.network_input_entry_size != TrueFlightNetworkPhysicsMoverInputsSize ||
             state.network_input_context_offset != 0x28 ||
             state.input_collection_offset != 0)
         {
-            return false;
+            return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
         }
         TrueFlightRewindHistoryHeader history{};
         if (!true_flight_validated_proxy_history(state,
@@ -2673,10 +2730,11 @@
                                                  state.network_input_entry_size,
                                                  history))
         {
-            return false;
+            return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
         }
         int maximum_local_frame = -1;
         int current_entry_count = 0;
+        std::uintptr_t current_entry = 0;
         for (int index = 0; index < history.data_history.num; ++index)
         {
             const auto entry = history.data_history.data +
@@ -2689,52 +2747,62 @@
                                                      server_frame,
                                                      local_frame))
             {
-                return false;
+                return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
             }
             maximum_local_frame = std::max(maximum_local_frame, local_frame);
-            std::uintptr_t default_input = 0;
-            std::string failure{};
-            if (!true_flight_find_default_input_in_collection(
-                    state,
-                    entry + static_cast<std::uintptr_t>(state.network_input_context_offset) +
-                        static_cast<std::uintptr_t>(state.input_collection_offset),
-                    false,
-                    default_input,
-                    failure))
-            {
-                return false;
-            }
-            TrueFlightFName mode{};
-            if (!safe_copy(&mode,
-                           reinterpret_cast<const void*>(default_input +
-                                                         state.suggested_mode_offset),
-                           sizeof(mode)) ||
-                !true_flight_fname_storage_valid(state, mode))
-            {
-                return false;
-            }
-            const bool mode_matches =
-                mode.comparison_index == state.flying_name.comparison_index &&
-                mode.number == state.flying_name.number;
-            // TDataRewindHistory::Initialize/RecordData define LatestFrame as
-            // max(DataHistory[i].LocalFrame). A retained older Flying entry is
-            // not evidence for this enable epoch; the newest entry itself must
-            // contain the patched mode.
             if (local_frame == history.latest_frame)
             {
                 ++current_entry_count;
-                if (!runtime_contract::true_flight_outbound_marker_is_current(
-                        mode_matches,
-                        local_frame,
-                        history.latest_frame))
-                {
-                    return false;
-                }
-                flying_server_frame = server_frame;
+                current_entry = entry;
+                observed_server_frame = server_frame;
             }
         }
-        return maximum_local_frame == history.latest_frame &&
-               current_entry_count == 1 && flying_server_frame >= 0;
+        if (!runtime_contract::true_flight_latest_history_entry_is_unique(
+                maximum_local_frame,
+                history.latest_frame,
+                current_entry_count) ||
+            !current_entry || observed_server_frame < 0)
+        {
+            observed_server_frame = -1;
+            return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
+        }
+
+        // Retained ring entries are not causal evidence and may legitimately
+        // contain holes or older collection shapes. Parse only the unique
+        // entry whose LocalFrame equals LatestFrame.
+        std::uintptr_t default_input = 0;
+        std::string failure{};
+        if (!true_flight_find_default_input_in_collection(
+                state,
+                current_entry +
+                    static_cast<std::uintptr_t>(state.network_input_context_offset) +
+                    static_cast<std::uintptr_t>(state.input_collection_offset),
+                false,
+                default_input,
+                failure))
+        {
+            observed_server_frame = -1;
+            return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
+        }
+        TrueFlightFName mode{};
+        if (!safe_copy(&mode,
+                       reinterpret_cast<const void*>(default_input +
+                                                     state.suggested_mode_offset),
+                       sizeof(mode)) ||
+            !true_flight_fname_storage_valid(state, mode))
+        {
+            observed_server_frame = -1;
+            return runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
+        }
+        const bool mode_matches =
+            mode.comparison_index == state.flying_name.comparison_index &&
+            mode.number == state.flying_name.number;
+        return runtime_contract::true_flight_outbound_marker_is_current(
+                   mode_matches,
+                   history.latest_frame,
+                   history.latest_frame)
+                   ? runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedFlying
+                   : runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedNonFlying;
     }
 
     auto true_flight_find_authoritative_flying_frame(
@@ -2760,6 +2828,7 @@
         }
         int maximum_local_frame = -1;
         int current_entry_count = 0;
+        std::uintptr_t current_entry = 0;
         for (int index = 0; index < history.data_history.num; ++index)
         {
             const auto entry = history.data_history.data +
@@ -2775,34 +2844,38 @@
                 return false;
             }
             maximum_local_frame = std::max(maximum_local_frame, local_frame);
-            TrueFlightFName mode{};
-            const auto mode_address = entry +
-                                      static_cast<std::uintptr_t>(
-                                          state.network_state_sync_context_offset) +
-                                      static_cast<std::uintptr_t>(
-                                          state.network_state_mode_offset);
-            if (!safe_copy(&mode,
-                           reinterpret_cast<const void*>(mode_address),
-                           sizeof(mode)) ||
-                !true_flight_fname_storage_valid(state, mode))
-            {
-                return false;
-            }
-            const bool mode_matches =
-                mode.comparison_index == state.flying_name.comparison_index &&
-                mode.number == state.flying_name.number;
             if (local_frame == history.latest_frame)
             {
                 ++current_entry_count;
-                if (!mode_matches)
-                {
-                    return false;
-                }
+                current_entry = entry;
                 flying_server_frame = server_frame;
             }
         }
-        return maximum_local_frame == history.latest_frame &&
-               current_entry_count == 1 && flying_server_frame >= 0;
+        if (!runtime_contract::true_flight_latest_history_entry_is_unique(
+                maximum_local_frame,
+                history.latest_frame,
+                current_entry_count) ||
+            !current_entry || flying_server_frame < 0)
+        {
+            flying_server_frame = -1;
+            return false;
+        }
+        TrueFlightFName mode{};
+        const auto mode_address = current_entry +
+                                  static_cast<std::uintptr_t>(
+                                      state.network_state_sync_context_offset) +
+                                  static_cast<std::uintptr_t>(
+                                      state.network_state_mode_offset);
+        if (!safe_copy(&mode,
+                       reinterpret_cast<const void*>(mode_address),
+                       sizeof(mode)) ||
+            !true_flight_fname_storage_valid(state, mode))
+        {
+            flying_server_frame = -1;
+            return false;
+        }
+        return mode.comparison_index == state.flying_name.comparison_index &&
+               mode.number == state.flying_name.number;
     }
 
     auto true_flight_publish_epoch_marker(std::atomic<int>& destination,
@@ -2830,16 +2903,107 @@
                g_true_flight_flying_input_patched.load(std::memory_order_acquire);
     }
 
+    struct TrueFlightNetworkCallObservation
+    {
+        std::uintptr_t object{0};
+        std::uintptr_t function{0};
+        bool authoritative_notify_eligible{false};
+        bool authoritative_flying_snapshot_valid{false};
+        int authoritative_flying_server_frame{-1};
+    };
+
+    constexpr std::size_t TrueFlightMaximumNestedNetworkObservations = 32;
+    thread_local std::array<TrueFlightNetworkCallObservation,
+                            TrueFlightMaximumNestedNetworkObservations>
+        g_true_flight_network_call_observations{};
+    thread_local std::size_t g_true_flight_network_call_observation_depth{0};
+    thread_local std::size_t g_true_flight_network_call_observation_overflow{0};
+
+    auto true_flight_begin_network_call_observation(void* object,
+                                                     void* function) noexcept
+        -> TrueFlightNetworkCallObservation*
+    {
+        if (g_true_flight_network_call_observation_overflow != 0 ||
+            g_true_flight_network_call_observation_depth >=
+                TrueFlightMaximumNestedNetworkObservations)
+        {
+            ++g_true_flight_network_call_observation_overflow;
+            return nullptr;
+        }
+        auto& observation = g_true_flight_network_call_observations[
+            g_true_flight_network_call_observation_depth++];
+        observation = {};
+        observation.object = reinterpret_cast<std::uintptr_t>(object);
+        observation.function = reinterpret_cast<std::uintptr_t>(function);
+        return &observation;
+    }
+
+    auto true_flight_take_network_call_observation(
+        void* object,
+        void* function,
+        TrueFlightNetworkCallObservation& observation) noexcept -> bool
+    {
+        observation = {};
+        if (g_true_flight_network_call_observation_overflow != 0)
+        {
+            --g_true_flight_network_call_observation_overflow;
+            return false;
+        }
+        if (g_true_flight_network_call_observation_depth == 0)
+        {
+            return false;
+        }
+        auto& stored = g_true_flight_network_call_observations[
+            --g_true_flight_network_call_observation_depth];
+        observation = stored;
+        stored = {};
+        if (observation.object != reinterpret_cast<std::uintptr_t>(object) ||
+            observation.function != reinterpret_cast<std::uintptr_t>(function))
+        {
+            // A mismatched callback boundary makes the remaining stack
+            // untrustworthy. Drop it rather than associating evidence with a
+            // different ProcessEvent invocation.
+            g_true_flight_network_call_observation_depth = 0;
+            return false;
+        }
+        return true;
+    }
+
     auto true_flight_observe_network_before_noexcept(void* object,
                                                       void* function,
                                                       void* params) noexcept -> void
     {
+        auto* call_observation = true_flight_begin_network_call_observation(object,
+                                                                            function);
         try
         {
             const auto& state = g_true_flight;
-            if (!true_flight_network_observation_eligible(state, object, function) ||
-                reinterpret_cast<std::uintptr_t>(function) !=
-                    state.server_receive_input_data_function)
+            if (!true_flight_network_observation_eligible(state, object, function))
+            {
+                return;
+            }
+            const auto function_address = reinterpret_cast<std::uintptr_t>(function);
+            if (function_address == state.on_rep_set_replicated_states_function)
+            {
+                if (call_observation)
+                {
+                    call_observation->authoritative_notify_eligible = true;
+                    const auto replicated_states_offset = prop_offset(
+                        state.replicated_states_property);
+                    if (replicated_states_offset >= 0)
+                    {
+                        const auto proxy_address = state.network_physics_component +
+                            static_cast<std::uintptr_t>(replicated_states_offset);
+                        call_observation->authoritative_flying_snapshot_valid =
+                            true_flight_find_authoritative_flying_frame(
+                                g_true_flight,
+                                proxy_address,
+                                call_observation->authoritative_flying_server_frame);
+                    }
+                }
+                return;
+            }
+            if (function_address != state.server_receive_input_data_function)
             {
                 return;
             }
@@ -2849,24 +3013,32 @@
             // submission into UE's outbound transport path, not server receipt.
             g_true_flight_network_transport_observed.store(true,
                                                             std::memory_order_release);
-            int flying_server_frame = -1;
-            if (params && true_flight_find_outbound_flying_frame(
-                              g_true_flight,
-                              reinterpret_cast<std::uintptr_t>(params),
-                              flying_server_frame))
+            int observed_server_frame = -1;
+            const auto outbound_observation = params
+                ? true_flight_classify_outbound_history(
+                      g_true_flight,
+                      reinterpret_cast<std::uintptr_t>(params),
+                      observed_server_frame)
+                : runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable;
+            if (outbound_observation ==
+                runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedFlying)
             {
                 true_flight_publish_epoch_marker(
                     g_true_flight_outbound_flying_server_frame,
-                    flying_server_frame);
+                    observed_server_frame);
                 g_true_flight_exact_flying_input_submitted.store(
                     true,
                     std::memory_order_release);
             }
-            else
+            else if (runtime_contract::true_flight_outbound_observation_withdraws_epoch(
+                         outbound_observation,
+                         observed_server_frame,
+                         g_true_flight_outbound_flying_server_frame.load(
+                             std::memory_order_acquire)))
             {
-                // A later outbound command that cannot prove its newest entry
-                // is Flying withdraws the whole causal epoch. A subsequent
-                // valid command must establish a fresh marker and server state.
+                // Only a fully parsed, causally newer non-Flying command
+                // withdraws an established epoch. An unreadable proxy is
+                // absence of evidence and must not erase a valid marker.
                 g_true_flight_exact_flying_input_submitted.store(
                     false,
                     std::memory_order_release);
@@ -2892,10 +3064,16 @@
     auto true_flight_observe_network_after_noexcept(void* object,
                                                      void* function) noexcept -> void
     {
+        TrueFlightNetworkCallObservation call_observation{};
+        const bool call_observation_matches =
+            true_flight_take_network_call_observation(object,
+                                                       function,
+                                                       call_observation);
         try
         {
             const auto& state = g_true_flight;
-            if (!true_flight_network_observation_eligible(state, object, function) ||
+            if (!call_observation_matches ||
+                !true_flight_network_observation_eligible(state, object, function) ||
                 !g_true_flight_network_transport_observed.load(
                     std::memory_order_acquire))
             {
@@ -2915,6 +3093,10 @@
             }
             else if (function_address == state.on_rep_set_replicated_states_function)
             {
+                if (!call_observation.authoritative_notify_eligible)
+                {
+                    return;
+                }
                 g_true_flight_on_rep_states_calls.fetch_add(1,
                                                             std::memory_order_acq_rel);
                 // A completed replicated-state notification is evidence of a
@@ -2933,28 +3115,18 @@
                 g_true_flight_authoritative_confirmation_tick_ms.store(
                     0,
                     std::memory_order_release);
-                int authoritative_flying_frame = -1;
-                const auto proxy_address = state.network_physics_component +
-                                           static_cast<std::uintptr_t>(
-                                               prop_offset(state.replicated_states_property));
-                if (!true_flight_find_authoritative_flying_frame(
-                        g_true_flight,
-                        proxy_address,
-                        authoritative_flying_frame))
+                if (!call_observation.authoritative_flying_snapshot_valid)
                 {
                     return;
                 }
+                const int authoritative_flying_frame =
+                    call_observation.authoritative_flying_server_frame;
                 g_true_flight_authoritative_flying_server_frame.store(
                     authoritative_flying_frame,
                     std::memory_order_release);
                 const int outbound_flying_frame =
                     g_true_flight_outbound_flying_server_frame.load(
                         std::memory_order_acquire);
-                const bool requested_transition = state.original_name_valid &&
-                    state.flying_name_valid &&
-                    (state.original_name.comparison_index !=
-                         state.flying_name.comparison_index ||
-                     state.original_name.number != state.flying_name.number);
                 const bool remote_confirmed =
                     runtime_contract::true_flight_remote_server_mode_confirmed(
                         state.enabled,
@@ -2971,7 +3143,6 @@
                         true,
                         state.has_authority_available,
                         state.has_authority,
-                        requested_transition,
                         true,
                         true,
                         outbound_flying_frame,
@@ -3148,8 +3319,7 @@
                 std::memory_order_acquire);
         const bool server_reply_observed = network_evidence_visible &&
             g_true_flight_server_reply_observed.load(std::memory_order_acquire);
-        const bool authority_available = state.has_authority_available &&
-            state.has_authority_source == "function";
+        const bool authority_available = state.has_authority_available;
         const bool cached_has_authority = authority_available && state.has_authority;
         const bool local_server_accepted =
             runtime_contract::true_flight_local_authority_mode_confirmed(
@@ -3157,7 +3327,7 @@
                 state.restoring,
                 state.network_session_detected,
                 flying_input_patched,
-                cached_has_authority,
+                authority_available,
                 cached_has_authority,
                 state.observed_name_valid,
                 state.observed_name.comparison_index,
@@ -3165,10 +3335,6 @@
                 state.flying_name_valid,
                 state.flying_name.comparison_index,
                 state.flying_name.number);
-        const bool requested_transition = state.original_name_valid &&
-            state.flying_name_valid &&
-            (state.original_name.comparison_index != state.flying_name.comparison_index ||
-             state.original_name.number != state.flying_name.number);
         const bool exact_flying_input_submitted = network_evidence_visible &&
             g_true_flight_exact_flying_input_submitted.load(std::memory_order_acquire);
         const int outbound_flying_server_frame = network_evidence_visible
@@ -3206,7 +3372,6 @@
                 server_reply_observed,
                 authority_available,
                 state.has_authority,
-                requested_transition,
                 true,
                 authoritative_confirmation_fresh,
                 outbound_flying_server_frame,

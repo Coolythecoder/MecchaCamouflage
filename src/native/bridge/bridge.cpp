@@ -34,6 +34,7 @@
 
 #include "../include/sdk.hpp"
 #include "../include/direct_bridge_abi.hpp"
+#include "../include/game_build_contract.hpp"
 #include "../include/runtime_contract.hpp"
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -81,9 +82,6 @@ namespace
     constexpr int LocalQueueDrainIdleTimeoutMs = 120000;
     constexpr bool MeshFirstPostImportTextureSyncEnabled = false;
     constexpr double MeshFirstRuntimeCoordinateMaxAvgErrorCm = 50.0;
-    constexpr std::uintptr_t RuntimePaintableComponentPackedSourceIdLegacyOffset = 0x2A8;
-    constexpr std::uintptr_t RuntimePaintableComponentPackedSourceIdUpdate330Offset = 0x2E0;
-
     constexpr std::uintptr_t OffClass = 0x10;
     constexpr std::uintptr_t OffName = 0x18;
     constexpr std::uintptr_t OffOuter = 0x20;
@@ -973,32 +971,21 @@ namespace
         {
             return 0;
         }
+        const auto profile = game_build_contract::select_pe_profile({
+            nt.FileHeader.TimeDateStamp,
+            nt.OptionalHeader.SizeOfImage,
+            nt.OptionalHeader.CheckSum,
+        });
         static const auto text_identity = main_module_text_file_identity();
-        const bool update_3_3_0 =
-            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7606F1u &&
-            text_identity.ok && text_identity.raw_size == 0x07AD2000u &&
-            text_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL;
-        if (update_3_3_0)
+        if (!game_build_contract::packed_route_supported(profile) ||
+            !text_identity.ok ||
+            !game_build_contract::text_matches_profile(
+                profile,
+                {text_identity.raw_size, text_identity.fnv1a64}))
         {
-            return RuntimePaintableComponentPackedSourceIdUpdate330Offset;
+            return 0;
         }
-        const bool steam_20260711 =
-            nt.FileHeader.TimeDateStamp == 0xB76CD1AFu &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7394E2u &&
-            text_identity.ok && text_identity.raw_size == 0x07AA2800u &&
-            text_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL;
-        const bool update_2_8_0 =
-            nt.FileHeader.TimeDateStamp == 0x047BA867u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7328BBu &&
-            text_identity.ok && text_identity.raw_size == 0x07AA2800u &&
-            text_identity.fnv1a64 == 0x079EDD688D78E96BULL;
-        return steam_20260711 || update_2_8_0
-                   ? RuntimePaintableComponentPackedSourceIdLegacyOffset
-                   : 0;
+        return game_build_contract::packed_source_id_offset(profile);
     }
 
     auto address_in_main_module(std::uintptr_t address) -> bool
@@ -18433,27 +18420,12 @@ namespace
             out.failure = "main_module_build_identity_mismatch";
             return out;
         }
-        const bool steam_20260711_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0xB76CD1AFu &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7394E2u;
-        // Steam public build 24256862, marketed as update2.8.0, captured on
-        // 2026-07-17. Keep the previous exact contract so an older installed
-        // copy remains supported without weakening the fail-closed identity.
-        const bool steam_update_2_8_0_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0x047BA867u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7328BBu;
-        // Steam public build 24396565 / update3.3.0, captured 2026-07-26.
-        // This build adds the Plump body type and moves the paint internals;
-        // retain an exact PE + .text identity instead of accepting nearby RVAs.
-        const bool steam_update_3_3_0_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7606F1u;
-        if (!steam_20260711_shipping_build &&
-            !steam_update_2_8_0_shipping_build &&
-            !steam_update_3_3_0_shipping_build)
+        const auto build_profile = game_build_contract::select_pe_profile({
+            nt.FileHeader.TimeDateStamp,
+            nt.OptionalHeader.SizeOfImage,
+            nt.OptionalHeader.CheckSum,
+        });
+        if (!game_build_contract::packed_route_supported(build_profile))
         {
             out.failure = "main_module_build_identity_mismatch";
             return out;
@@ -18461,61 +18433,27 @@ namespace
         static const auto text_file_identity = main_module_text_file_identity();
         const bool text_identity_matches =
             text_file_identity.ok &&
-            ((steam_update_3_3_0_shipping_build &&
-              text_file_identity.raw_size == 0x07AD2000u &&
-              text_file_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL) ||
-             (steam_20260711_shipping_build &&
-              text_file_identity.raw_size == 0x07AA2800u &&
-              text_file_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL) ||
-             (steam_update_2_8_0_shipping_build &&
-              text_file_identity.raw_size == 0x07AA2800u &&
-              text_file_identity.fnv1a64 == 0x079EDD688D78E96BULL));
+            game_build_contract::text_matches_profile(
+                build_profile,
+                {text_file_identity.raw_size, text_file_identity.fnv1a64});
         if (!text_identity_matches)
         {
             out.failure = "main_module_text_identity_mismatch";
             return out;
         }
-
-        const std::uintptr_t ExpectedThunkRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x512EB30
-                : (steam_update_2_8_0_shipping_build ? 0x50E39A0 : 0x50E40E0);
-        const std::uintptr_t ExpectedImplementationRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5158610
-                : (steam_update_2_8_0_shipping_build ? 0x50FD9F0 : 0x50FBD80);
-        const std::uintptr_t ExpectedDecoderRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5168C50
-                : (steam_update_2_8_0_shipping_build ? 0x5105740 : 0x5103A10);
-        const std::uintptr_t ExpectedEnqueueInnerRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x514BAF0
-                : (steam_update_2_8_0_shipping_build ? 0x50F5CF0 : 0x50F5EE0);
-        const std::uintptr_t ExpectedCompactStrokeExpanderRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x514C3F0
-                : (steam_update_2_8_0_shipping_build ? 0x50F63B0 : 0x50F65A0);
-        const std::uintptr_t ExpectedSkeletalPreflightRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5160660
-                : (steam_update_2_8_0_shipping_build ? 0x50F5F20 : 0x50F6110);
-        const std::uintptr_t ExpectedComponentContextResolverRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x3AEA200
-                : (steam_update_2_8_0_shipping_build ? 0x3AEACE0 : 0x3AEAF10);
-        const std::uintptr_t ExpectedManagerResolverRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5135B50
-                : (steam_update_2_8_0_shipping_build ? 0x50E8A70 : 0x50E9170);
-        const std::uintptr_t ExpectedManagerEnqueueRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5177000
-                : (steam_update_2_8_0_shipping_build ? 0x510AD60 : 0x5109030);
-        const std::uintptr_t ExpectedQueueCoalescerRva =
-            steam_update_3_3_0_shipping_build
-                ? 0x5176E00
-                : (steam_update_2_8_0_shipping_build ? 0x510AB60 : 0x5108E30);
+        const bool extended_body_type_shipping_build =
+            game_build_contract::uses_extended_body_type_layout(build_profile);
+        const auto expected_rvas = game_build_contract::packed_route_rvas(build_profile);
+        const auto ExpectedThunkRva = expected_rvas.thunk;
+        const auto ExpectedImplementationRva = expected_rvas.implementation;
+        const auto ExpectedDecoderRva = expected_rvas.decoder;
+        const auto ExpectedEnqueueInnerRva = expected_rvas.enqueue_inner;
+        const auto ExpectedCompactStrokeExpanderRva = expected_rvas.compact_stroke_expander;
+        const auto ExpectedSkeletalPreflightRva = expected_rvas.skeletal_preflight;
+        const auto ExpectedComponentContextResolverRva = expected_rvas.component_context_resolver;
+        const auto ExpectedManagerResolverRva = expected_rvas.manager_resolver;
+        const auto ExpectedManagerEnqueueRva = expected_rvas.manager_enqueue;
+        const auto ExpectedQueueCoalescerRva = expected_rvas.queue_coalescer;
 
         std::vector<std::uintptr_t> thunks{};
         for (std::uintptr_t slot = 0; slot <= 0x180; slot += sizeof(std::uintptr_t))
@@ -18555,7 +18493,7 @@ namespace
                                    {0x44, 0x8B, 0x4B, 0xF8,
                                     0x41, 0x8B, 0xC1,
                                     0x8B, 0x4B, 0xFC}) ||
-            !(steam_update_3_3_0_shipping_build
+            !(extended_body_type_shipping_build
                   ? internal_code_matches(implementation + 0xD5,
                                           {0x41, 0x0B, 0xC8, 0x41, 0x0B, 0xC9, 0x74, 0x56})
                   : internal_code_matches(implementation + 0xD5,
@@ -18566,17 +18504,18 @@ namespace
         }
         const auto decoder = internal_rel32_call_target(implementation + 0x1E);
         const auto enqueue_inner = internal_rel32_call_target(
-            implementation + (steam_update_3_3_0_shipping_build ? 0x14C : 0x14D));
+            implementation + (extended_body_type_shipping_build ? 0x14C : 0x14D));
         if (!address_in_main_module_code(decoder) || decoder - module.base != ExpectedDecoderRva ||
-            !(steam_update_3_3_0_shipping_build
+            !(extended_body_type_shipping_build
                   ? (internal_code_matches(decoder,
                                            {0x44, 0x89, 0x44, 0x24, 0x18,
                                             0x53, 0x55, 0x57, 0x41, 0x55, 0x41, 0x56,
                                             0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00}) &&
                      internal_code_matches(decoder + 0x6D,
                                            {0x83, 0x7F, 0x08, 0x15}) &&
-                     // update3.3.0 accepts both legacy version 1 records and
-                     // extended BodyType-bearing version 2 records.
+                     // update3.3.0 and the 3.9.1-era public build accept both
+                     // legacy version 1 records and extended BodyType-bearing
+                     // version 2 records.
                      internal_code_matches(decoder + 0x7A,
                                            {0x0F, 0xB6, 0x02,
                                             0x88, 0x44, 0x24, 0x33,
@@ -18598,7 +18537,7 @@ namespace
         const auto compact_stroke_expander = internal_rel32_call_target(enqueue_inner + 0x8B);
         const auto skeletal_preflight = module.base + ExpectedSkeletalPreflightRva;
         const bool skeletal_preflight_matches =
-            steam_update_3_3_0_shipping_build
+            extended_body_type_shipping_build
                 ? (internal_code_matches(skeletal_preflight,
                                          {0x48, 0x8B, 0xC4,
                                           0x48, 0x89, 0x58, 0x08,
@@ -18629,7 +18568,7 @@ namespace
                                     0x48, 0x89, 0x74, 0x24, 0x18,
                                     0x48, 0x89, 0x7C, 0x24, 0x20}) ||
             internal_rel32_call_target(compact_stroke_expander +
-                                       (steam_update_3_3_0_shipping_build ? 0x22C : 0x21F)) != skeletal_preflight ||
+                                       (extended_body_type_shipping_build ? 0x22C : 0x21F)) != skeletal_preflight ||
             !address_in_main_module_code(skeletal_preflight) ||
             !skeletal_preflight_matches)
         {
@@ -18638,7 +18577,7 @@ namespace
         }
         const auto component_context_resolver = internal_rel32_call_target(enqueue_inner + 0x175);
         const auto manager_resolver = internal_rel32_call_target(enqueue_inner + 0x182);
-        if (!(steam_update_3_3_0_shipping_build
+        if (!(extended_body_type_shipping_build
                   ? internal_code_matches(enqueue_inner + 0x166,
                                           {0x48, 0x8B, 0x86, 0xA8, 0x00, 0x00, 0x00,
                                            0x48, 0x85, 0xC0,
@@ -18761,80 +18700,39 @@ namespace
             out.failure = "main_module_build_identity_mismatch";
             return out;
         }
-        const bool legacy_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0x534F2F4Bu &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFE000u &&
-            nt.OptionalHeader.CheckSum == 0x0A735A7Cu;
-        // Steam Shipping build captured from the single-host investigation on
-        // 2026-07-11.  The no-resend call chain is byte-identical to the legacy
-        // build at the verified offsets below after a uniform -0xBC0 RVA shift.
-        const bool steam_20260711_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0xB76CD1AFu &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7394E2u;
-        // Steam public build 24256862 / update2.8.0, captured 2026-07-17.
-        const bool steam_update_2_8_0_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0x047BA867u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AAFD000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7328BBu;
-        // Steam public build 24396565 / update3.3.0, captured 2026-07-26.
-        const bool steam_update_3_3_0_shipping_build =
-            nt.FileHeader.TimeDateStamp == 0x20DD32B7u &&
-            nt.OptionalHeader.SizeOfImage == 0x0AB27000u &&
-            nt.OptionalHeader.CheckSum == 0x0A7606F1u;
-        if (!legacy_shipping_build &&
-            !steam_20260711_shipping_build &&
-            !steam_update_2_8_0_shipping_build &&
-            !steam_update_3_3_0_shipping_build)
+        const auto build_profile = game_build_contract::select_pe_profile({
+            nt.FileHeader.TimeDateStamp,
+            nt.OptionalHeader.SizeOfImage,
+            nt.OptionalHeader.CheckSum,
+        });
+        if (!game_build_contract::no_resend_route_supported(build_profile))
         {
             out.failure = "main_module_build_identity_mismatch";
             return out;
         }
-        if (extended_body_type_param_layout != steam_update_3_3_0_shipping_build)
+        const bool extended_body_type_shipping_build =
+            game_build_contract::uses_extended_body_type_layout(build_profile);
+        if (extended_body_type_param_layout != extended_body_type_shipping_build)
         {
             out.failure = "PaintAtUVWithBrush_build_param_layout_mismatch";
             return out;
         }
         static const auto text_file_identity = main_module_text_file_identity();
-        const bool text_identity_matches = text_file_identity.ok &&
-                                           ((legacy_shipping_build &&
-                                             text_file_identity.raw_size == 0x07AA3200u &&
-                                             text_file_identity.fnv1a64 == 0x085F72BE8C58A9E6ULL) ||
-                                            (steam_20260711_shipping_build &&
-                                             text_file_identity.raw_size == 0x07AA2800u &&
-                                             text_file_identity.fnv1a64 == 0x4200B2CAF330F8C3ULL) ||
-                                            (steam_update_2_8_0_shipping_build &&
-                                             text_file_identity.raw_size == 0x07AA2800u &&
-                                             text_file_identity.fnv1a64 == 0x079EDD688D78E96BULL) ||
-                                            (steam_update_3_3_0_shipping_build &&
-                                             text_file_identity.raw_size == 0x07AD2000u &&
-                                             text_file_identity.fnv1a64 == 0xE50F7B8ACB0DCAEEULL));
+        const bool text_identity_matches =
+            text_file_identity.ok &&
+            game_build_contract::text_matches_profile(
+                build_profile,
+                {text_file_identity.raw_size, text_file_identity.fnv1a64});
         if (!text_identity_matches)
         {
             out.failure = "main_module_text_identity_mismatch";
             return out;
         }
-
-        const std::uintptr_t ExpectedThunkRva = steam_update_3_3_0_shipping_build
-                                                    ? 0x512F880
-                                                    : (steam_update_2_8_0_shipping_build
-                                                           ? 0x50E46E0
-                                                           : (steam_20260711_shipping_build ? 0x50E4E20 : 0x50E59E0));
-        const std::uintptr_t ExpectedImplRva = steam_update_3_3_0_shipping_build
-                                                   ? 0x515C3E0
-                                                   : (steam_update_2_8_0_shipping_build
-                                                          ? 0x5100700
-                                                          : (steam_20260711_shipping_build ? 0x50FEA90 : 0x50FF650));
-        const std::uintptr_t ExpectedConstructorRva = steam_update_3_3_0_shipping_build
-                                                          ? 0x51255D0
-                                                          : (steam_update_2_8_0_shipping_build
-                                                                 ? 0x50D9F60
-                                                                 : (steam_20260711_shipping_build ? 0x50DA6A0 : 0x50DB260));
-        const std::uintptr_t ExpectedCommonRva = steam_update_3_3_0_shipping_build
-                                                     ? 0x5140540
-                                                     : (steam_update_2_8_0_shipping_build
-                                                            ? 0x50ED9C0
-                                                            : (steam_20260711_shipping_build ? 0x50EE0C0 : 0x50EEC80));
+        const auto expected_rvas = game_build_contract::no_resend_route_rvas(build_profile);
+        const auto ExpectedThunkRva = expected_rvas.thunk;
+        const auto ExpectedImplRva = expected_rvas.implementation;
+        const auto ExpectedConstructorRva = expected_rvas.stroke_constructor;
+        const auto ExpectedCommonRva = expected_rvas.common;
         std::vector<InternalNoResendRoute> matches{};
         for (std::uintptr_t slot = 0; slot <= 0x180; slot += sizeof(std::uintptr_t))
         {
@@ -18843,7 +18741,7 @@ namespace
             {
                 continue;
             }
-            if (!(steam_update_3_3_0_shipping_build
+            if (!(extended_body_type_shipping_build
                       ? internal_code_matches(thunk,
                                               {0x48, 0x89, 0x5C, 0x24, 0x08,
                                                0x48, 0x89, 0x74, 0x24, 0x18,
@@ -18860,7 +18758,7 @@ namespace
                 continue;
             }
             const auto impl = internal_rel32_call_target(
-                thunk + (steam_update_3_3_0_shipping_build ? 0x19E : 0x1A2));
+                thunk + (extended_body_type_shipping_build ? 0x19E : 0x1A2));
             if (!address_in_main_module_code(impl) || impl - module.base != ExpectedImplRva ||
                 !internal_code_matches(impl,
                                        {0x48, 0x89, 0x5C, 0x24, 0x08,
@@ -18868,14 +18766,14 @@ namespace
                                         0x48, 0x89, 0x74, 0x24, 0x18,
                                         0x57, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,
                                         0x48, 0x8B, 0xE9}) ||
-                !internal_code_matches(impl + (steam_update_3_3_0_shipping_build ? 0x33 : 0x38),
+                !internal_code_matches(impl + (extended_body_type_shipping_build ? 0x33 : 0x38),
                                        {0x45, 0x33, 0xC0}))
             {
                 continue;
             }
             const auto stroke_constructor = internal_rel32_call_target(impl + 0x28);
             const auto common = internal_rel32_call_target(
-                impl + (steam_update_3_3_0_shipping_build ? 0x95 : 0x8B));
+                impl + (extended_body_type_shipping_build ? 0x95 : 0x8B));
             if (!address_in_main_module_code(stroke_constructor) ||
                 !address_in_main_module_code(common) ||
                 stroke_constructor - module.base != ExpectedConstructorRva ||
@@ -18891,7 +18789,7 @@ namespace
                                        "xxx????xxxxxxxx????") ||
                 !internal_code_matches(stroke_constructor + 0x46,
                                        {0xC7, 0x41, 0x4C, 0xFF, 0xFF, 0xFF, 0xFF}) ||
-                !(steam_update_3_3_0_shipping_build
+                !(extended_body_type_shipping_build
                       ? internal_code_matches(stroke_constructor + 0xF0,
                                               {0xC6, 0x81, 0xB4, 0x00, 0x00, 0x00, 0x04})
                       : internal_code_matches(stroke_constructor + 0xEF,
@@ -18899,7 +18797,7 @@ namespace
             {
                 continue;
             }
-            const bool common_matches = steam_update_3_3_0_shipping_build
+            const bool common_matches = extended_body_type_shipping_build
                                             ? (internal_code_matches(
                                                    common,
                                                    {0x48, 0x8B, 0xC4, 0x55, 0x53, 0x57, 0x41, 0x57,
@@ -18965,7 +18863,7 @@ namespace
                 continue;
             }
             const auto branch_instruction =
-                common + (steam_update_3_3_0_shipping_build ? 0x38E : 0x379);
+                common + (extended_body_type_shipping_build ? 0x38E : 0x379);
             if (safe_read<std::uint8_t>(branch_instruction, 0) != 0x0F ||
                 safe_read<std::uint8_t>(branch_instruction + 1, 0) != 0x85)
             {
@@ -18976,7 +18874,7 @@ namespace
                 static_cast<std::intptr_t>(branch_instruction + 6) +
                 static_cast<std::intptr_t>(true_branch_displacement));
             const auto expected_true_branch_target =
-                common + (steam_update_3_3_0_shipping_build ? 0x4B0 : 0x49B);
+                common + (extended_body_type_shipping_build ? 0x4B0 : 0x49B);
             if (!address_in_main_module_code(true_branch_target) ||
                 true_branch_target != expected_true_branch_target)
             {
@@ -19000,6 +18898,22 @@ namespace
         return matches.front();
     }
 
+    auto sdk_internal_common_uses_extended_body_type_layout(
+        const ModuleRange& module,
+        std::uintptr_t common) -> bool
+    {
+        if (!module.base)
+        {
+            return false;
+        }
+        return common == module.base +
+                             game_build_contract::no_resend_route_rvas(
+                                 game_build_contract::Profile::Update330).common ||
+               common == module.base +
+                             game_build_contract::no_resend_route_rvas(
+                                 game_build_contract::Profile::Update391Era).common;
+    }
+
     auto sdk_validate_internal_common_no_resend_preconditions(std::uintptr_t component,
                                                               std::uintptr_t stroke_constructor,
                                                               std::uintptr_t common,
@@ -19008,7 +18922,7 @@ namespace
     {
         const auto module = main_module_range();
         const bool extended_body_type_layout =
-            module.base && common == module.base + 0x5140540;
+            sdk_internal_common_uses_extended_body_type_layout(module, common);
         const std::uintptr_t component_ready_offset =
             extended_body_type_layout ? 0x220 : 0x1E8;
         const std::uintptr_t triangle_cache_offset =
@@ -19070,10 +18984,10 @@ namespace
             return false;
         }
 
-        // Current-build common+0x2a7..+0x307 dispatches through these four
-        // UTextureRenderTarget2D pointers.  The +0x2c8 counter increments even
-        // when a selected pointer is absent, so validate every channel required
-        // by TargetChannel before treating that counter as a call postcondition.
+        // The common route dispatches through these four UTextureRenderTarget2D
+        // pointers. Its build-specific counter increments even when a selected
+        // pointer is absent, so validate every channel required by TargetChannel
+        // before treating that counter as a call postcondition.
         auto require_channel_target = [&](std::uintptr_t offset, const char* name) -> bool {
             const auto target = safe_read<std::uintptr_t>(component + offset);
             if (!live_uobject_not_destroyed(target))
@@ -19132,7 +19046,7 @@ namespace
                       "FPaintStroke must remain trivially destructible");
         const auto module = main_module_range();
         const bool extended_body_type_layout =
-            module.base && common == module.base + 0x5140540;
+            sdk_internal_common_uses_extended_body_type_layout(module, common);
         const std::uintptr_t target_channel_offset =
             extended_body_type_layout ? 0xB4 : offsetof(sdk::FPaintStroke, TargetChannel);
         const std::uintptr_t dispatch_count_offset =
@@ -21811,7 +21725,7 @@ namespace
             true_flight_before_on_produce_input_seh_guarded(object, function, params);
             reinterpret_cast<ProcessEventFn>(original)(object, function, params);
             true_flight_observe_network_after_seh_guarded(object, function);
-            // The Blueprint returns a fresh collection whose last entry is its
+            // The Blueprint returns a fresh collection containing one typed
             // MyClimbingInputBatch. Patch that authoritative return value only
             // after the original event has built it.
             true_flight_after_on_produce_input_seh_guarded(object, function, params);

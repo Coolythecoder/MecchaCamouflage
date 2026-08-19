@@ -1,4 +1,5 @@
 #include "../include/sdk.hpp"
+#include "../include/game_build_contract.hpp"
 #include "../include/runtime_contract.hpp"
 
 #include <algorithm>
@@ -11,6 +12,75 @@
 
 int main()
 {
+    using BuildProfile = game_build_contract::Profile;
+    const auto current_profile = game_build_contract::select_pe_profile(
+        game_build_contract::Update391EraPe);
+    const auto current_packed = game_build_contract::packed_route_rvas(current_profile);
+    const auto current_no_resend = game_build_contract::no_resend_route_rvas(current_profile);
+    const auto update_330_profile = game_build_contract::select_pe_profile(
+        game_build_contract::Update330Pe);
+    const auto update_330_packed = game_build_contract::packed_route_rvas(update_330_profile);
+    auto wrong_current_pe = game_build_contract::Update391EraPe;
+    ++wrong_current_pe.checksum;
+    auto wrong_current_text = game_build_contract::Update391EraText;
+    ++wrong_current_text.bridge_fnv1a64;
+    if (current_profile != BuildProfile::Update391Era ||
+        !game_build_contract::text_matches_profile(
+            current_profile,
+            game_build_contract::Update391EraText) ||
+        game_build_contract::text_matches_profile(current_profile, wrong_current_text) ||
+        game_build_contract::select_pe_profile(wrong_current_pe) != BuildProfile::Unsupported ||
+        !game_build_contract::packed_route_supported(current_profile) ||
+        !game_build_contract::no_resend_route_supported(current_profile) ||
+        !game_build_contract::uses_extended_body_type_layout(current_profile) ||
+        game_build_contract::packed_source_id_offset(current_profile) != 0x2E0 ||
+        current_packed.thunk != 0x512CD60 ||
+        current_packed.implementation != 0x51597C0 ||
+        current_packed.decoder != 0x516B720 ||
+        current_packed.enqueue_inner != 0x514BF30 ||
+        current_packed.compact_stroke_expander != 0x514C830 ||
+        current_packed.skeletal_preflight != 0x51626C0 ||
+        current_packed.component_context_resolver != 0x3ACC810 ||
+        current_packed.manager_resolver != 0x5133D30 ||
+        current_packed.manager_enqueue != 0x5179AD0 ||
+        current_packed.queue_coalescer != 0x51798D0 ||
+        current_no_resend.thunk != 0x512DAB0 ||
+        current_no_resend.implementation != 0x515D750 ||
+        current_no_resend.stroke_constructor != 0x5121EB0 ||
+        current_no_resend.common != 0x513FB30 ||
+        game_build_contract::select_pe_profile(game_build_contract::LegacyNoResendPe) !=
+            BuildProfile::LegacyNoResend ||
+        !game_build_contract::text_matches_profile(
+            BuildProfile::LegacyNoResend,
+            game_build_contract::LegacyNoResendText) ||
+        game_build_contract::no_resend_route_rvas(BuildProfile::LegacyNoResend).thunk !=
+            0x50E59E0 ||
+        game_build_contract::select_pe_profile(game_build_contract::Steam20260711Pe) !=
+            BuildProfile::Steam20260711 ||
+        !game_build_contract::text_matches_profile(
+            BuildProfile::Steam20260711,
+            game_build_contract::Steam20260711Text) ||
+        game_build_contract::packed_route_rvas(BuildProfile::Steam20260711).thunk !=
+            0x50E40E0 ||
+        game_build_contract::select_pe_profile(game_build_contract::Update280Pe) !=
+            BuildProfile::Update280 ||
+        !game_build_contract::text_matches_profile(
+            BuildProfile::Update280,
+            game_build_contract::Update280Text) ||
+        game_build_contract::packed_route_rvas(BuildProfile::Update280).thunk != 0x50E39A0 ||
+        update_330_profile != BuildProfile::Update330 ||
+        !game_build_contract::text_matches_profile(
+            update_330_profile,
+            game_build_contract::Update330Text) ||
+        update_330_packed.thunk != 0x512EB30 ||
+        !game_build_contract::packed_route_supported(BuildProfile::Steam20260711) ||
+        game_build_contract::packed_route_supported(BuildProfile::LegacyNoResend) ||
+        !game_build_contract::no_resend_route_supported(BuildProfile::LegacyNoResend) ||
+        game_build_contract::packed_source_id_offset(BuildProfile::Update280) != 0x2A8)
+    {
+        return 47;
+    }
+
     bool parsed_enabled = false;
     using FlightDirection = runtime_contract::TrueFlightParameterDirection;
     using FlightJobState = runtime_contract::TrueFlightJobTerminalState;
@@ -106,30 +176,49 @@ int main()
         !runtime_contract::true_flight_outbound_marker_is_current(true, 122, 122) ||
         runtime_contract::true_flight_outbound_marker_is_current(true, 121, 122) ||
         runtime_contract::true_flight_outbound_marker_is_current(false, 122, 122) ||
+        !runtime_contract::true_flight_latest_history_entry_is_unique(122, 122, 1) ||
+        runtime_contract::true_flight_latest_history_entry_is_unique(121, 122, 1) ||
+        runtime_contract::true_flight_latest_history_entry_is_unique(122, 122, 2) ||
+        !runtime_contract::true_flight_collection_candidate_is_unique(1) ||
+        runtime_contract::true_flight_collection_candidate_is_unique(0) ||
+        runtime_contract::true_flight_collection_candidate_is_unique(2) ||
+        runtime_contract::true_flight_outbound_observation_withdraws_epoch(
+            runtime_contract::TrueFlightOutboundHistoryObservation::Unreadable,
+            123,
+            122) ||
+        runtime_contract::true_flight_outbound_observation_withdraws_epoch(
+            runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedFlying,
+            123,
+            122) ||
+        runtime_contract::true_flight_outbound_observation_withdraws_epoch(
+            runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedNonFlying,
+            122,
+            122) ||
+        !runtime_contract::true_flight_outbound_observation_withdraws_epoch(
+            runtime_contract::TrueFlightOutboundHistoryObservation::ValidatedNonFlying,
+            123,
+            122) ||
         !runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, false,
-            true, true, true, 120, 121) ||
+            true, true, 120, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, false, true, true, true, false,
-            true, true, true, 120, 121) ||
+            true, true, 120, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, true,
-            true, true, true, 120, 121) ||
+            true, true, 120, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, false,
-            false, true, true, 120, 121) ||
+            false, true, 120, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, false,
-            true, false, true, 120, 121) ||
+            true, false, 120, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, false,
-            true, true, false, 120, 121) ||
+            true, true, 122, 121) ||
         runtime_contract::true_flight_remote_server_mode_confirmed(
             true, false, true, true, true, true, true, true, true, true, false,
-            true, true, true, 122, 121) ||
-        runtime_contract::true_flight_remote_server_mode_confirmed(
-            true, false, true, true, true, true, true, true, true, true, false,
-            true, true, true, 121, 121) ||
+            true, true, 121, 121) ||
         !cancel_wins_started || !cancel_wins_cancelled || !cancel_wins_commit_rejected ||
         cancel_wins.load() != FlightJobState::Cancelled ||
         !commit_wins_started || !commit_wins_committed || !commit_wins_cancel_rejected ||
